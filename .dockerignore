@@ -3,6 +3,7 @@
 .env
 .env.*
 node_modules
+dist
 data
 .data
 downloads
@@ -15,11 +16,6 @@ downloads
 *.log
 npm-debug.log*
 .DS_Store
-dist
-src
-index.html
-tsconfig.json
-vite.config.ts
 metadata.json
 README.md
 render.yaml
