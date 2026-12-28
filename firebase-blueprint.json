@@ -1,0 +1,178 @@
+{
+  "entities": {
+    "VaultProfile": {
+      "title": "VaultProfile",
+      "description": "User workspace preferences and Google Drive target folder configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "driveRootFolderId": { "type": "string", "maxLength": 160 },
+        "driveRootFolderName": { "type": "string", "maxLength": 160 },
+        "batchSize": { "type": "number" },
+        "maxConcurrency": { "type": "number" },
+        "maxRetries": { "type": "number" },
+        "engineStatus": { "type": "string", "enum": ["idle", "running", "paused", "stopping"] },
+        "automationEnabled": { "type": "boolean" },
+        "scheduleIntervalMinutes": { "type": "number" },
+        "lastRunAt": { "type": "string", "maxLength": 64 },
+        "nextRunAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "driveRootFolderName", "batchSize", "maxConcurrency", "maxRetries", "engineStatus", "createdAt", "updatedAt"]
+    },
+    "CatalogSource": {
+      "title": "CatalogSource",
+      "description": "Configured origin catalog source for discovering magic video metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 160 },
+        "sourceType": {
+          "type": "string",
+          "enum": ["bilibili_season", "bilibili_series", "bilibili_favlist", "bilibili_space", "bilibili_url", "bilivault_remote", "manifest"]
+        },
+        "url": { "type": "string", "maxLength": 1000 },
+        "lastScannedAt": { "type": "string", "maxLength": 64 },
+        "totalDiscovered": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "scanning", "error", "paused"] },
+        "lastError": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "sourceType", "url", "totalDiscovered", "status", "createdAt", "updatedAt"]
+    },
+    "VideoRecord": {
+      "title": "VideoRecord",
+      "description": "Persistent inventory record for a single discovered magic video across download, classification, Drive upload, and retry lifecycle.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "externalId": { "type": "string", "maxLength": 160 },
+        "originalTitle": { "type": "string", "maxLength": 300 },
+        "normalizedTitle": { "type": "string", "maxLength": 300 },
+        "filename": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "sourceUrl": { "type": "string", "maxLength": 1000 },
+        "canonicalUrl": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "maxLength": 80 },
+        "subcategory": { "type": "string", "maxLength": 80 },
+        "tags": { "type": "array" },
+        "confidence": { "type": "number" },
+        "needsReview": { "type": "boolean" },
+        "estimatedSizeBytes": { "type": "number" },
+        "actualSizeBytes": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PENDING",
+            "DOWNLOADING",
+            "DOWNLOADED",
+            "CLASSIFYING",
+            "CLASSIFIED",
+            "UPLOAD_PENDING",
+            "UPLOADING",
+            "UPLOADED",
+            "VERIFIED",
+            "RETRY_PENDING",
+            "FAILED_FINAL"
+          ]
+        },
+        "retryCount": { "type": "number" },
+        "retryPass": { "type": "number" },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "errorPhase": { "type": "string", "maxLength": 60 },
+        "nextRetryAt": { "type": "string", "maxLength": 64 },
+        "tempFilePath": { "type": "string", "maxLength": 300 },
+        "driveFileId": { "type": "string", "maxLength": 160 },
+        "driveFolderId": { "type": "string", "maxLength": 160 },
+        "driveFolderPath": { "type": "string", "maxLength": 260 },
+        "driveWebViewLink": { "type": "string", "maxLength": 500 },
+        "isDuplicate": { "type": "boolean" },
+        "duplicateOfId": { "type": "string", "maxLength": 128 },
+        "orderIndex": { "type": "number" },
+        "downloadedAt": { "type": "string", "maxLength": 64 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "externalId",
+        "originalTitle",
+        "sourceUrl",
+        "canonicalUrl",
+        "category",
+        "subcategory",
+        "tags",
+        "confidence",
+        "needsReview",
+        "status",
+        "retryCount",
+        "retryPass",
+        "isDuplicate",
+        "orderIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PipelineLog": {
+      "title": "PipelineLog",
+      "description": "Structured execution and error audit log for automated catalog, download, classification, and Drive upload jobs.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "videoId": { "type": "string", "maxLength": 128 },
+        "level": { "type": "string", "enum": ["info", "warn", "error", "success"] },
+        "phase": {
+          "type": "string",
+          "enum": ["explore", "download", "classify", "upload", "verify", "retry", "system", "auth", "drive"]
+        },
+        "message": { "type": "string", "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "level", "phase", "message", "createdAt"]
+    },
+    "DriveFolderMap": {
+      "title": "DriveFolderMap",
+      "description": "Cached mapping between magic library category paths and created Google Drive folder IDs.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "maxLength": 80 },
+        "subcategory": { "type": "string", "maxLength": 80 },
+        "folderPath": { "type": "string", "maxLength": 260 },
+        "driveFolderId": { "type": "string", "maxLength": 160 },
+        "parentFolderId": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "category", "folderPath", "driveFolderId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/VaultProfile" },
+      "description": "Private configuration and Drive root target for the authenticated user."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/CatalogSource" },
+      "description": "Catalog sources owned by the authenticated user."
+    },
+    "/users/{userId}/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/VideoRecord" },
+      "description": "Persistent magic video inventory and pipeline state owned by the authenticated user."
+    },
+    "/users/{userId}/logs/{logId}": {
+      "schema": { "$ref": "#/entities/PipelineLog" },
+      "description": "Structured pipeline activity and retry logs owned by the authenticated user."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/DriveFolderMap" },
+      "description": "Google Drive folder ID mapping cache owned by the authenticated user."
+    }
+  }
+}

@@ -1,0 +1,455 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isValidEngineStatus(val) {
+      return val in ['idle', 'running', 'paused', 'stopping'];
+    }
+
+    function isValidSourceType(val) {
+      return val in [
+        'bilibili_season',
+        'bilibili_series',
+        'bilibili_favlist',
+        'bilibili_space',
+        'bilibili_url',
+        'bilivault_remote',
+        'manifest'
+      ];
+    }
+
+    function isValidSourceStatus(val) {
+      return val in ['active', 'scanning', 'error', 'paused'];
+    }
+
+    function isValidVideoStatus(val) {
+      return val in [
+        'PENDING',
+        'DOWNLOADING',
+        'DOWNLOADED',
+        'CLASSIFYING',
+        'CLASSIFIED',
+        'UPLOAD_PENDING',
+        'UPLOADING',
+        'UPLOADED',
+        'VERIFIED',
+        'RETRY_PENDING',
+        'FAILED_FINAL'
+      ];
+    }
+
+    function isValidLogLevel(val) {
+      return val in ['info', 'warn', 'error', 'success'];
+    }
+
+    function isValidLogPhase(val) {
+      return val in ['explore', 'download', 'classify', 'upload', 'verify', 'retry', 'system', 'auth', 'drive'];
+    }
+
+    function isValidTags(tags) {
+      return tags is list && tags.size() <= 10 && (tags.size() == 0 || (tags[0] is string && tags[0].size() <= 50));
+    }
+
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'driveRootFolderName',
+          'batchSize',
+          'maxConcurrency',
+          'maxRetries',
+          'engineStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'displayName',
+          'driveRootFolderId',
+          'driveRootFolderName',
+          'batchSize',
+          'maxConcurrency',
+          'maxRetries',
+          'engineStatus',
+          'automationEnabled',
+          'scheduleIntervalMinutes',
+          'lastRunAt',
+          'nextRunAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isOptionalString(data, 'displayName', 120)
+        && isOptionalString(data, 'driveRootFolderId', 160)
+        && data.driveRootFolderName is string && data.driveRootFolderName.size() >= 1 && data.driveRootFolderName.size() <= 160
+        && data.batchSize is number && data.batchSize >= 1 && data.batchSize <= 100
+        && data.maxConcurrency is number && data.maxConcurrency >= 1 && data.maxConcurrency <= 10
+        && data.maxRetries is number && data.maxRetries >= 1 && data.maxRetries <= 10
+        && data.engineStatus is string && isValidEngineStatus(data.engineStatus)
+        && (!('automationEnabled' in data) || data.automationEnabled is bool)
+        && isOptionalNumber(data, 'scheduleIntervalMinutes', 5, 10080)
+        && isOptionalString(data, 'lastRunAt', 64)
+        && isOptionalString(data, 'nextRunAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSource(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'sourceType',
+          'url',
+          'totalDiscovered',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'sourceType',
+          'url',
+          'lastScannedAt',
+          'totalDiscovered',
+          'status',
+          'lastError',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.sourceType is string && isValidSourceType(data.sourceType)
+        && data.url is string && data.url.size() <= 1000
+        && isOptionalString(data, 'lastScannedAt', 64)
+        && data.totalDiscovered is number && data.totalDiscovered >= 0 && data.totalDiscovered <= 100000
+        && data.status is string && isValidSourceStatus(data.status)
+        && isOptionalString(data, 'lastError', 400)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideo(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'externalId',
+          'originalTitle',
+          'sourceUrl',
+          'canonicalUrl',
+          'category',
+          'subcategory',
+          'tags',
+          'confidence',
+          'needsReview',
+          'status',
+          'retryCount',
+          'retryPass',
+          'isDuplicate',
+          'orderIndex',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'sourceId',
+          'externalId',
+          'originalTitle',
+          'normalizedTitle',
+          'filename',
+          'description',
+          'sourceUrl',
+          'canonicalUrl',
+          'category',
+          'subcategory',
+          'tags',
+          'confidence',
+          'needsReview',
+          'estimatedSizeBytes',
+          'actualSizeBytes',
+          'durationSec',
+          'status',
+          'retryCount',
+          'retryPass',
+          'lastError',
+          'errorPhase',
+          'nextRetryAt',
+          'tempFilePath',
+          'driveFileId',
+          'driveFolderId',
+          'driveFolderPath',
+          'driveWebViewLink',
+          'isDuplicate',
+          'duplicateOfId',
+          'orderIndex',
+          'downloadedAt',
+          'verifiedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isOptionalString(data, 'sourceId', 128)
+        && data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 160
+        && data.originalTitle is string && data.originalTitle.size() >= 1 && data.originalTitle.size() <= 300
+        && isOptionalString(data, 'normalizedTitle', 300)
+        && isOptionalString(data, 'filename', 240)
+        && isOptionalString(data, 'description', 1000)
+        && data.sourceUrl is string && data.sourceUrl.size() >= 1 && data.sourceUrl.size() <= 1000
+        && data.canonicalUrl is string && data.canonicalUrl.size() >= 1 && data.canonicalUrl.size() <= 1000
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.subcategory is string && data.subcategory.size() <= 80
+        && isValidTags(data.tags)
+        && data.confidence is number && data.confidence >= 0 && data.confidence <= 1
+        && data.needsReview is bool
+        && isOptionalNumber(data, 'estimatedSizeBytes', 0, 100000000000)
+        && isOptionalNumber(data, 'actualSizeBytes', 0, 100000000000)
+        && isOptionalNumber(data, 'durationSec', 0, 604800)
+        && data.status is string && isValidVideoStatus(data.status)
+        && data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 20
+        && data.retryPass is number && data.retryPass >= 0 && data.retryPass <= 5
+        && isOptionalString(data, 'lastError', 500)
+        && isOptionalString(data, 'errorPhase', 60)
+        && isOptionalString(data, 'nextRetryAt', 64)
+        && isOptionalString(data, 'tempFilePath', 300)
+        && isOptionalString(data, 'driveFileId', 160)
+        && isOptionalString(data, 'driveFolderId', 160)
+        && isOptionalString(data, 'driveFolderPath', 260)
+        && isOptionalString(data, 'driveWebViewLink', 500)
+        && data.isDuplicate is bool
+        && isOptionalString(data, 'duplicateOfId', 128)
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 1000000
+        && isOptionalString(data, 'downloadedAt', 64)
+        && isOptionalString(data, 'verifiedAt', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLog(data, userId) {
+      return data.keys().hasAll(['ownerId', 'level', 'phase', 'message', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'videoId', 'level', 'phase', 'message', 'createdAt'])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && isOptionalString(data, 'videoId', 128)
+        && data.level is string && isValidLogLevel(data.level)
+        && data.phase is string && isValidLogPhase(data.phase)
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 600
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFolder(data, userId) {
+      return data.keys().hasAll(['ownerId', 'category', 'folderPath', 'driveFolderId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'category', 'subcategory', 'folderPath', 'driveFolderId', 'parentFolderId', 'createdAt', 'updatedAt'])
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && isOptionalString(data, 'subcategory', 80)
+        && data.folderPath is string && data.folderPath.size() >= 1 && data.folderPath.size() <= 260
+        && data.driveFolderId is string && data.driveFolderId.size() >= 1 && data.driveFolderId.size() <= 160
+        && isOptionalString(data, 'parentFolderId', 160)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Connection probe path (never leaks private data)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /users/{userId} {
+      allow read, write: if false;
+
+      match /profile/{docId} {
+        allow get: if isOwner(userId) && isValidId(docId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(docId)
+          && isValidProfile(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId)
+          && isValidProfile(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'driveRootFolderId',
+            'driveRootFolderName',
+            'batchSize',
+            'maxConcurrency',
+            'maxRetries',
+            'engineStatus',
+            'automationEnabled',
+            'scheduleIntervalMinutes',
+            'lastRunAt',
+            'nextRunAt',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /sources/{sourceId} {
+        allow get: if isOwner(userId) && isValidId(sourceId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(sourceId)
+          && isValidSource(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(sourceId)
+          && isValidSource(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'url',
+            'lastScannedAt',
+            'totalDiscovered',
+            'status',
+            'lastError',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(sourceId);
+      }
+
+      match /videos/{videoId} {
+        allow get: if isOwner(userId) && isValidId(videoId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(videoId)
+          && isValidVideo(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(videoId)
+          && isValidVideo(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: classify or edit metadata
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'normalizedTitle',
+              'filename',
+              'description',
+              'category',
+              'subcategory',
+              'tags',
+              'confidence',
+              'needsReview',
+              'status',
+              'updatedAt'
+            ])
+            // Action: download / upload / verify pipeline progress (lock verified driveFileId)
+            || (
+              existing().status != 'VERIFIED'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'estimatedSizeBytes',
+                'actualSizeBytes',
+                'durationSec',
+                'status',
+                'retryCount',
+                'retryPass',
+                'lastError',
+                'errorPhase',
+                'nextRetryAt',
+                'tempFilePath',
+                'driveFileId',
+                'driveFolderId',
+                'driveFolderPath',
+                'driveWebViewLink',
+                'isDuplicate',
+                'duplicateOfId',
+                'downloadedAt',
+                'verifiedAt',
+                'updatedAt'
+              ])
+            )
+            // Action: explicit retry / reset state
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'retryCount',
+              'retryPass',
+              'lastError',
+              'errorPhase',
+              'nextRetryAt',
+              'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(videoId);
+      }
+
+      match /logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(logId)
+          && isValidLog(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /folders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) && isValidId(folderId)
+          && isValidFolder(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(folderId)
+          && isValidFolder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'category',
+            'subcategory',
+            'folderPath',
+            'driveFolderId',
+            'parentFolderId',
+            'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+    }
+  }
+}

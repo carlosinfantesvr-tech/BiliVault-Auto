@@ -1,0 +1,8 @@
+{
+  "name": " BiliVault auto",
+  "description": "Private web application to download Bilibili videos as MP4 using Node.js 22, yt-dlp, and FFmpeg, ready for Docker deployment on Render.com.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

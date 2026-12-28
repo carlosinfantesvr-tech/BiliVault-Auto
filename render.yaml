@@ -1,0 +1,93 @@
+services:
+  # Servicio principal listo para funcionar 24/7 sin mantener el iPad/Safari abierto.
+  # Incluye API Express + frontend React + PipelineWorker persistente en segundo plano.
+  - type: web
+    name: billy-vault-auto-web
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: billy-vault-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: DOWNLOAD_DIR
+        value: /data/downloads
+      - key: STATE_DIR
+        value: /data/state
+      - key: AUTOMATION_ENABLED
+        value: "true"
+      - key: AUTOMATION_INTERVAL_MINUTES
+        value: "60"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BILIVAULT_BASE_URL
+        value: https://bilivault.onrender.com
+      - key: BILIVAULT_USERNAME
+        sync: false
+      - key: BILIVAULT_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false
+      - key: DRIVE_ROOT_FOLDER_NAME
+        value: Learn Some Magic
+      - key: DATABASE_URL
+        fromDatabase:
+          name: billy-vault-auto-db
+          property: connectionString
+
+  # Worker independiente opcional para escalar el procesamiento fuera del proceso web.
+  # Requiere compartir cola mediante PostgreSQL (DATABASE_URL) y su propio token offline de Drive.
+  - type: worker
+    name: billy-vault-auto-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: starter
+    dockerCommand: npx tsx render/worker.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DOWNLOAD_DIR
+        value: /tmp/downloads
+      - key: STATE_DIR
+        value: /tmp/state
+      - key: AUTOMATION_ENABLED
+        value: "true"
+      - key: AUTOMATION_INTERVAL_MINUTES
+        value: "60"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: BILIVAULT_BASE_URL
+        value: https://bilivault.onrender.com
+      - key: BILIVAULT_USERNAME
+        sync: false
+      - key: BILIVAULT_PASSWORD
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false
+      - key: DRIVE_ROOT_FOLDER_NAME
+        value: Learn Some Magic
+      - key: DATABASE_URL
+        fromDatabase:
+          name: billy-vault-auto-db
+          property: connectionString
+
+databases:
+  - name: billy-vault-auto-db
+    databaseName: billy_vault_auto
+    plan: basic-256mb
