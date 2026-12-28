@@ -25,6 +25,8 @@ services:
         value: "true"
       - key: AUTOMATION_INTERVAL_MINUTES
         value: "60"
+      - key: WATCHDOG_TIMEOUT_SEC
+        value: "90"
       - key: GEMINI_API_KEY
         sync: false
       - key: BILIVAULT_BASE_URL
@@ -66,6 +68,8 @@ services:
         value: "true"
       - key: AUTOMATION_INTERVAL_MINUTES
         value: "60"
+      - key: WATCHDOG_TIMEOUT_SEC
+        value: "90"
       - key: GEMINI_API_KEY
         sync: false
       - key: BILIVAULT_BASE_URL

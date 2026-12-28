@@ -209,6 +209,11 @@ export class BiliVaultConnector implements VideoSourceConnector {
     const origin = new URL(safeBase.url).origin;
 
     // 1. Trigger remote job
+    const combineSignal = (timeoutMs: number) =>
+      req.signal
+        ? AbortSignal.any([req.signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+
     const startRes = await fetch(`${origin}/api/download`, {
       method: 'POST',
       headers: {
@@ -216,7 +221,7 @@ export class BiliVaultConnector implements VideoSourceConnector {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ url: req.sourceUrl, quality: 'best', codec: 'h264' }),
-      signal: AbortSignal.timeout(20_000),
+      signal: combineSignal(20_000),
     });
 
     if (!startRes.ok) {
@@ -234,10 +239,20 @@ export class BiliVaultConnector implements VideoSourceConnector {
 
     // 2. Poll remote job status
     while (Date.now() < deadline) {
+      if (req.signal?.aborted) {
+        const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       await new Promise((r) => setTimeout(r, 2500));
+      if (req.signal?.aborted) {
+        const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const jobRes = await fetch(`${origin}/api/jobs/${encodeURIComponent(jobId)}`, {
         headers: { Authorization: authHeader },
-        signal: AbortSignal.timeout(15_000),
+        signal: combineSignal(15_000),
       });
       if (!jobRes.ok) {
         throw new Error(`Error consultando trabajo ${jobId} en BiliVault (HTTP ${jobRes.status}).`);
@@ -262,7 +277,7 @@ export class BiliVaultConnector implements VideoSourceConnector {
         // 3. Stream finished MP4 to local temp path
         const fileRes = await fetch(`${origin}/api/files/${encodeURIComponent(jobId)}`, {
           headers: { Authorization: authHeader },
-          signal: AbortSignal.timeout(10 * 60 * 1000),
+          signal: combineSignal(10 * 60 * 1000),
         });
         if (!fileRes.ok || !fileRes.body) {
           throw new Error(`No se pudo descargar el MP4 terminado desde BiliVault (HTTP ${fileRes.status}).`);
@@ -275,15 +290,31 @@ export class BiliVaultConnector implements VideoSourceConnector {
         const total = Number(fileRes.headers.get('content-length') || 0);
 
         await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            readable.destroy(Object.assign(new Error('Descarga remota cancelada.'), { name: 'AbortError' }));
+            ws.destroy();
+          };
+          req.signal?.addEventListener('abort', onAbort, { once: true });
+          const cleanup = () => req.signal?.removeEventListener('abort', onAbort);
+
           readable.on('data', (chunk: Buffer) => {
             bytes += chunk.length;
             if (total > 0) {
               req.onProgress?.(Math.min(99, Math.round((bytes / total) * 100)), bytes, total);
             }
           });
-          readable.on('error', reject);
-          ws.on('error', reject);
-          ws.on('finish', resolve);
+          readable.on('error', (err) => {
+            cleanup();
+            reject(err);
+          });
+          ws.on('error', (err) => {
+            cleanup();
+            reject(err);
+          });
+          ws.on('finish', () => {
+            cleanup();
+            resolve();
+          });
           readable.pipe(ws);
         });
 

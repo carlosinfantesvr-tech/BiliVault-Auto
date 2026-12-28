@@ -6,6 +6,7 @@ import {
   buildDriveFolderPath,
   buildVideoFilename,
   canonicalizeSourceUrl,
+  classifyPipelineError,
   computeRetrySchedule,
   quickOrganizeVideoMetadata,
 } from '../src/shared/catalog.ts';
@@ -131,7 +132,130 @@ async function run() {
   assert.equal(o3.category, 'Card Magic');
   assert.equal(o3.subcategory, 'ACAAN');
 
-  console.log('ALL PIPELINE TESTS PASSED (10/10).');
+  // 11. Error classification (permanent vs quota vs auth vs stalled vs temporary)
+  assert.equal(classifyPipelineError('HTTP 401: invalid_grant'), 'auth');
+  assert.equal(classifyPipelineError('Google Drive HTTP 403: storageQuotaExceeded'), 'quota');
+  assert.equal(classifyPipelineError('Watchdog: tarea bloqueada sin progreso durante 95s'), 'stalled');
+  assert.equal(classifyPipelineError('No se encontró un identificador BV válido', 404), 'permanent');
+  assert.equal(classifyPipelineError('fetch failed: ECONNRESET', 503), 'temporary');
+
+  // 12-15. Restart auto-resume, watchdog orphan/inconsistency recovery, source registration & telemetry
+  const tmpAuto = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-auto-'));
+  try {
+    const dlDir = path.join(tmpAuto, 'dl');
+    const stDir = path.join(tmpAuto, 'state');
+    fs.mkdirSync(dlDir, { recursive: true });
+    fs.mkdirSync(stDir, { recursive: true });
+    const fakeTempFile = path.join(dlDir, '002 - Ready [BV2Ready].mp4');
+    fs.writeFileSync(fakeTempFile, Buffer.alloc(1024, 1));
+
+    const statePath = path.join(stDir, 'worker-queue.json');
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        status: 'running',
+        automationEnabled: true,
+        scheduleIntervalMinutes: 60,
+        jobs: [
+          {
+            ownerUid: 'u1',
+            videoId: 'v_dl',
+            externalId: 'BV1DL',
+            title: 'Downloading Interrupted',
+            sourceUrl: 'https://www.bilibili.com/video/BV1DL/',
+            category: 'Card Magic',
+            subcategory: '',
+            filename: '001 - DL [BV1DL].mp4',
+            orderIndex: 1,
+            rootFolderName: 'Learn Some Magic',
+            status: 'DOWNLOADING',
+            progressPct: 40,
+            bytesDownloaded: 400,
+            totalBytes: 1000,
+            retryCount: 0,
+            retryPass: 0,
+            maxRetries: 5,
+            lockedBy: 'old_pid_123',
+            updatedAt: new Date(Date.now() - 120_000).toISOString(),
+          },
+          {
+            ownerUid: 'u1',
+            videoId: 'v_ul',
+            externalId: 'BV2Ready',
+            title: 'Uploading Interrupted',
+            sourceUrl: 'https://www.bilibili.com/video/BV2Ready/',
+            category: 'Card Magic',
+            subcategory: '',
+            filename: '002 - Ready [BV2Ready].mp4',
+            orderIndex: 2,
+            rootFolderName: 'Learn Some Magic',
+            status: 'UPLOADING',
+            progressPct: 50,
+            bytesDownloaded: 1024,
+            totalBytes: 1024,
+            retryCount: 0,
+            retryPass: 0,
+            maxRetries: 5,
+            tempFilePath: fakeTempFile,
+            lockedBy: 'old_pid_123',
+            updatedAt: new Date(Date.now() - 120_000).toISOString(),
+          },
+          {
+            ownerUid: 'u1',
+            videoId: 'v_ghost',
+            externalId: 'BV3Ghost',
+            title: 'Missing Temp Upload',
+            sourceUrl: 'https://www.bilibili.com/video/BV3Ghost/',
+            category: 'Card Magic',
+            subcategory: '',
+            filename: '003 - Ghost [BV3Ghost].mp4',
+            orderIndex: 3,
+            rootFolderName: 'Learn Some Magic',
+            status: 'UPLOAD_PENDING',
+            progressPct: 100,
+            bytesDownloaded: 500,
+            totalBytes: 500,
+            retryCount: 0,
+            retryPass: 0,
+            maxRetries: 5,
+            tempFilePath: path.join(dlDir, 'does-not-exist.mp4'),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+
+    const recoveredWorker = new PipelineWorker(dlDir, stDir);
+    const rSnap = recoveredWorker.getSnapshot('u1');
+    assert.equal(rSnap.status, 'running', 'Worker must auto-resume after restart when automationEnabled is true');
+    assert.equal(rSnap.jobs.length, 3, 'No jobs may be lost during restart recovery');
+    assert.equal(rSnap.jobs.find((j) => j.videoId === 'v_dl')?.status, 'RETRY_PENDING', 'Interrupted download must become RETRY_PENDING');
+    assert.equal(rSnap.jobs.find((j) => j.videoId === 'v_ul')?.status, 'UPLOAD_PENDING', 'Interrupted upload with temp file must resume at UPLOAD_PENDING');
+
+    const swept = recoveredWorker.runWatchdogSweep(Date.now());
+    assert.ok(swept >= 1, 'Watchdog must repair UPLOAD_PENDING with missing temp file');
+    assert.equal(recoveredWorker.getSnapshot('u1').jobs.find((j) => j.videoId === 'v_ghost')?.status, 'PENDING');
+    assert.ok((recoveredWorker.getSnapshot('u1').stuckTasksRecovered ?? 0) >= 1);
+
+    recoveredWorker.registerSources('u1', [
+      { id: 'src_1', name: 'Main Space', url: 'https://space.bilibili.com/3537119205132569' },
+    ]);
+    const reloaded = new PipelineWorker(dlDir, stDir);
+    const tSnap = reloaded.getSnapshot('u1');
+    assert.equal(tSnap.registeredSourcesCount, 1, 'Registered sources must persist across restarts');
+    assert.ok(tSnap.circuitBreakers?.source.state === 'closed');
+    assert.ok(tSnap.circuitBreakers?.drive.state === 'closed');
+    assert.equal(typeof tSnap.watchdogTimeoutSec, 'number');
+    assert.equal(typeof tSnap.tasksPerMinute, 'number');
+    assert.equal(typeof tSnap.downloadBytesPerSecond, 'number');
+    assert.equal(typeof tSnap.uploadBytesPerSecond, 'number');
+  } finally {
+    fs.rmSync(tmpAuto, { recursive: true, force: true });
+  }
+
+  console.log('ALL PIPELINE TESTS PASSED (15/15).');
 }
 
 void run();

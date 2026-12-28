@@ -318,8 +318,26 @@ export const DOWNLOAD_ENGINE_OPTIONS: Array<{ value: DownloadEngineMode; label: 
   },
 ];
 
+export type CircuitState = 'closed' | 'open' | 'half_open';
+export type RecoveryState = 'healthy' | 'recovering' | 'degraded' | 'circuit_open';
+
+export interface CircuitBreakerSnapshot {
+  state: CircuitState;
+  failures: number;
+  openUntil: string | null;
+  lastError: string | null;
+}
+
+export interface DriveQuotaSnapshot {
+  limitBytes: number | null;
+  usageBytes: number;
+  availableBytes: number | null;
+  checkedAt: string;
+}
+
 export interface WorkerRuntimeSnapshot {
   status: EngineStatus;
+  workerInstanceId?: string;
   engineMode: DownloadEngineMode;
   maxConcurrency: number;
   curlAvailable: boolean;
@@ -329,6 +347,24 @@ export interface WorkerRuntimeSnapshot {
   queuedCount: number;
   totalBytesProcessed: number;
   bytesPerSecond: number;
+  downloadBytesPerSecond?: number;
+  uploadBytesPerSecond?: number;
+  lastProgressAt?: string | null;
+  secondsSinceLastProgress?: number | null;
+  tasksPerMinute?: number;
+  stuckTasksRecovered?: number;
+  activeStuckCount?: number;
+  totalRetries?: number;
+  lastSystemActivityAt?: string | null;
+  recoveryState?: RecoveryState;
+  watchdogTimeoutSec?: number;
+  registeredSourcesCount?: number;
+  isTickActive?: boolean;
+  circuitBreakers?: {
+    source: CircuitBreakerSnapshot;
+    drive: CircuitBreakerSnapshot;
+  };
+  driveQuota?: DriveQuotaSnapshot | null;
   jobs: Array<{
     videoId: string;
     title: string;
@@ -348,6 +384,9 @@ export interface WorkerRuntimeSnapshot {
     driveFileId?: string;
     driveWebViewLink?: string;
     driveFolderPath?: string;
+    lastProgressAt?: string;
+    stalledSec?: number;
+    isStuck?: boolean;
     updatedAt: string;
   }>;
   updatedAt: string;
@@ -591,6 +630,38 @@ export function computeRetrySchedule(
         : 600_000;
   const jitter = Math.floor(baseMs * (0.15 * Math.random()));
   return { shouldRetry: true, nextPass: pass, delayMs: baseMs + jitter };
+}
+
+export type PipelineErrorKind = 'temporary' | 'permanent' | 'quota' | 'auth' | 'stalled';
+
+export function classifyPipelineError(errMessage: string, statusCode?: number): PipelineErrorKind {
+  const msg = String(errMessage || '');
+  if (
+    statusCode === 401 ||
+    /HTTP 401|invalid_grant|unauthorized|Sesión de Google Drive expirada|Authentication required/i.test(msg)
+  ) {
+    return 'auth';
+  }
+  if (
+    /storageQuotaExceeded|insufficient\s*storage|espacio\s*insuficiente|quota\s*exceeded|userRateLimitExceeded|disk\s*full|ENOSPC/i.test(
+      msg,
+    )
+  ) {
+    return 'quota';
+  }
+  if (/watchdog|sin progreso|bloquead[oa]|stalled|Tiempo máximo.*agotado/i.test(msg)) {
+    return 'stalled';
+  }
+  if (
+    statusCode === 404 ||
+    statusCode === 410 ||
+    /No se encontró un identificador BV|código -404|código 62002|código 62004|稿件不可见|video unavailable|URL de descarga inválida|Nombre de archivo inseguro|No hay stream MP4 público disponible/i.test(
+      msg,
+    )
+  ) {
+    return 'permanent';
+  }
+  return 'temporary';
 }
 
 export function isSafeHttpUrl(raw: string | undefined | null): boolean {

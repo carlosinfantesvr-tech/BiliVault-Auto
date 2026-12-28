@@ -190,6 +190,27 @@ export async function getDriveFileMetadata(token: string, fileId: string): Promi
   return driveJsonFetch<DriveFileInfo>(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?${params}`, token);
 }
 
+export async function getDriveStorageQuota(token: string): Promise<{
+  limitBytes: number | null;
+  usageBytes: number;
+  availableBytes: number | null;
+  checkedAt: string;
+}> {
+  const data = await driveJsonFetch<{
+    storageQuota?: { limit?: string; usage?: string; usageInDrive?: string };
+  }>(`${DRIVE_API}/about?fields=storageQuota`, token);
+  const rawLimit = data.storageQuota?.limit;
+  const limitBytes = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
+  const usageBytes = Number(data.storageQuota?.usage || data.storageQuota?.usageInDrive || 0);
+  const availableBytes = limitBytes !== null ? Math.max(0, limitBytes - usageBytes) : null;
+  return {
+    limitBytes,
+    usageBytes,
+    availableBytes,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 /**
  * Resumable streaming upload from a local file path to Google Drive without loading the video into RAM.
  */
@@ -237,7 +258,11 @@ export async function uploadFileResumableToDrive(params: {
 
   if (!initRes.ok) {
     const body = await initRes.text().catch(() => '');
-    throw new Error(`No se pudo iniciar subida reanudable en Drive (HTTP ${initRes.status}): ${clampText(body, 180)}`);
+    const err = new Error(
+      `No se pudo iniciar subida reanudable en Drive (HTTP ${initRes.status}): ${clampText(body, 180)}`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = initRes.status;
+    throw err;
   }
 
   const uploadUrl = initRes.headers.get('location');
@@ -305,8 +330,8 @@ export async function uploadFileResumableToDrive(params: {
           },
           body: slice,
           signal: params.signal
-            ? AbortSignal.any([params.signal, AbortSignal.timeout(180_000)])
-            : AbortSignal.timeout(180_000),
+            ? AbortSignal.any([params.signal, AbortSignal.timeout(90_000)])
+            : AbortSignal.timeout(90_000),
         });
 
         if (chunkRes.status === 308) {

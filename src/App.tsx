@@ -145,6 +145,25 @@ export default function App() {
       setVideos(data.videos);
       setLogs(data.logs);
       setFolders(data.folders);
+      // Mirror active sources to the server queue so unattended cycles discover new videos automatically.
+      const activeSources = data.sources
+        .filter((s) => s.status !== 'paused' && /^https?:\/\//i.test(s.url))
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          url: s.url,
+          rootFolderName: data.profile.driveRootFolderName || DEFAULT_ROOT_FOLDER,
+          rootFolderId: data.profile.driveRootFolderId,
+          maxRetries: data.profile.maxRetries,
+        }));
+      if (activeSources.length > 0) {
+        void apiFetch('/api/worker/register-sources', {
+          method: 'POST',
+          body: JSON.stringify({ sources: activeSources }),
+        }).catch(() => {
+          // Non-blocking sync
+        });
+      }
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Error cargando datos persistentes.');
     } finally {
@@ -1201,10 +1220,12 @@ export default function App() {
                   </label>
                   <div className="text-xs text-[#94A3B8] tabular-nums">
                     Descargas: <span className="font-mono text-[#38BDF8]">{workerSnap?.activeDownloads || 0}</span>
+                    {' '}
+                    (<span className="font-mono text-[#38BDF8]">{formatBytes(workerSnap?.downloadBytesPerSecond ?? workerSnap?.bytesPerSecond ?? 0)}/s</span>)
                     {' · '}
                     Subidas: <span className="font-mono text-[#22C55E]">{workerSnap?.activeUploads || 0}</span>
-                    {' · '}
-                    <span className="font-mono text-white">{formatBytes(workerSnap?.bytesPerSecond || 0)}/s</span>
+                    {' '}
+                    (<span className="font-mono text-[#22C55E]">{formatBytes(workerSnap?.uploadBytesPerSecond || 0)}/s</span>)
                   </div>
                 </div>
 
@@ -1224,6 +1245,121 @@ export default function App() {
                   </button>
                 </div>
               </section>
+
+              {/* Autonomous Watchdog & Recovery Telemetry */}
+              {workerSnap && (
+                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1A2436] pb-3">
+                    <div className="flex items-center gap-2">
+                      <Activity className="h-4 w-4 text-[#22C55E]" />
+                      <h2 className="font-display text-sm font-semibold text-white">Watchdog y recuperación automática</h2>
+                    </div>
+                    <span
+                      className={`text-xs font-semibold ${
+                        workerSnap.recoveryState === 'circuit_open'
+                          ? 'text-[#EF4444]'
+                          : workerSnap.recoveryState === 'recovering'
+                            ? 'text-[#F59E0B]'
+                            : workerSnap.recoveryState === 'degraded'
+                              ? 'text-[#FBBF24]'
+                              : 'text-[#22C55E]'
+                      }`}
+                    >
+                      {workerSnap.recoveryState === 'circuit_open'
+                        ? 'Circuit breaker abierto'
+                        : workerSnap.recoveryState === 'recovering'
+                          ? 'Recuperando tarea bloqueada'
+                          : workerSnap.recoveryState === 'degraded'
+                            ? 'Degradado (reintentos activos)'
+                            : 'Saludable'}
+                    </span>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Worker real</div>
+                      <div className="mt-1 font-mono font-medium text-[#E2E8F0]">
+                        {workerSnap.status}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Último avance</div>
+                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
+                        {workerSnap.secondsSinceLastProgress !== null && workerSnap.secondsSinceLastProgress !== undefined
+                          ? `hace ${workerSnap.secondsSinceLastProgress}s`
+                          : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Ritmo</div>
+                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
+                        {workerSnap.tasksPerMinute ?? 0} /min
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Bloqueadas / recup.</div>
+                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
+                        <span className={(workerSnap.activeStuckCount || 0) > 0 ? 'text-[#F59E0B]' : ''}>
+                          {workerSnap.activeStuckCount ?? 0}
+                        </span>
+                        {' / '}
+                        {workerSnap.stuckTasksRecovered ?? 0}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Reintentos</div>
+                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
+                        {workerSnap.totalRetries ?? stats.retryCount}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
+                      <div className="text-[11px] text-[#64748B]">Última actividad</div>
+                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
+                        {formatDateTime(workerSnap.lastSystemActivityAt)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-[#94A3B8]">
+                    <span>
+                      Timeout watchdog:{' '}
+                      <span className="font-mono text-[#E2E8F0]">{workerSnap.watchdogTimeoutSec ?? 90}s</span>
+                    </span>
+                    <span>
+                      Circuito fuente:{' '}
+                      <span
+                        className={`font-mono ${
+                          workerSnap.circuitBreakers?.source.state === 'open' ? 'text-[#EF4444]' : 'text-[#22C55E]'
+                        }`}
+                      >
+                        {workerSnap.circuitBreakers?.source.state ?? 'closed'}
+                      </span>
+                    </span>
+                    <span>
+                      Circuito Drive:{' '}
+                      <span
+                        className={`font-mono ${
+                          workerSnap.circuitBreakers?.drive.state === 'open' ? 'text-[#EF4444]' : 'text-[#22C55E]'
+                        }`}
+                      >
+                        {workerSnap.circuitBreakers?.drive.state ?? 'closed'}
+                      </span>
+                    </span>
+                    {workerSnap.driveQuota && workerSnap.driveQuota.availableBytes !== null && (
+                      <span>
+                        Espacio libre en Drive:{' '}
+                        <span className="font-mono text-[#E2E8F0]">
+                          {formatBytes(workerSnap.driveQuota.availableBytes)}
+                        </span>
+                      </span>
+                    )}
+                    <span>
+                      Fuentes auto:{' '}
+                      <span className="font-mono text-[#E2E8F0]">{workerSnap.registeredSourcesCount ?? 0}</span>
+                    </span>
+                  </div>
+                </section>
+              )}
 
               {/* Scheduler + Connections Row */}
               <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -1477,6 +1613,11 @@ export default function App() {
                                   ? `${formatBytes(j.status === 'UPLOADING' ? j.bytesUploaded : j.bytesDownloaded)} / ${formatBytes(j.totalBytes)}`
                                   : 'Esperando metadatos'}
                                 {j.retryCount > 0 ? ` · Reintento ${j.retryCount}` : ''}
+                                {j.stalledSec && j.stalledSec >= 20 ? (
+                                  <span className={j.isStuck ? ' text-[#EF4444]' : ' text-[#FBBF24]'}>
+                                    {` · Sin avance ${j.stalledSec}s`}
+                                  </span>
+                                ) : null}
                               </span>
                               {j.driveWebViewLink && (
                                 <a

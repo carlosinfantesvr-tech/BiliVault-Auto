@@ -49,16 +49,25 @@ app.use(express.json({ limit: '4mb' }));
 
 const worker = new PipelineWorker(DOWNLOAD_DIR, STATE_DIR);
 void worker.detectTools().then(() => {
-  if (String(process.env.AUTOMATION_ENABLED || '').toLowerCase() === 'true') {
+  const autoEnv = String(process.env.AUTOMATION_ENABLED || '').toLowerCase() === 'true';
+  if (autoEnv) {
     const intervalMin = Number.parseInt(process.env.AUTOMATION_INTERVAL_MINUTES || '60', 10) || 60;
     worker.setAutomationConfig({ enabled: true, intervalMinutes: intervalMin });
   }
   worker.startLoop();
+  // Kick off an immediate non-blocking recovery & discovery cycle on boot when automation is enabled.
+  if (autoEnv || worker.getAutomationSnapshot().enabled) {
+    setTimeout(() => {
+      void worker.runAutomationCycle();
+    }, 3_000).unref?.();
+  }
 });
 
 // Public health endpoint (compatible with Render health checks)
 app.get('/api/health', (_req, res) => {
   const tools = worker.getToolStatus();
+  const auto = worker.getAutomationSnapshot();
+  const snap = worker.getSnapshot('__health__');
   res.json({
     ready: true,
     node: process.version,
@@ -70,6 +79,13 @@ app.get('/api/health', (_req, res) => {
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     remoteBiliVaultConfigured: tools.remoteBiliVaultConfigured,
     driveOfflineConfigured: tools.driveOfflineConfigured,
+    automationEnabled: auto.enabled,
+    workerStatus: snap.status,
+    recoveryState: snap.recoveryState,
+    stuckTasksRecovered: snap.stuckTasksRecovered,
+    watchdogTimeoutSec: snap.watchdogTimeoutSec,
+    registeredSourcesCount: snap.registeredSourcesCount,
+    circuitBreakers: snap.circuitBreakers,
     diskUsedBytes: tools.diskUsedBytes,
     diskFreeBytes: tools.diskFreeBytes,
     timestamp: new Date().toISOString(),
@@ -168,6 +184,31 @@ app.get('/api/worker/status', requireFirebaseAuth, (req: AuthedRequest, res) => 
     automation: worker.getAutomationSnapshot(),
     tools: worker.getToolStatus(),
   });
+});
+
+// Persist active source URLs on the server so unattended cycles detect new videos automatically
+app.post('/api/worker/register-sources', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    sources: z
+      .array(
+        z.object({
+          id: z.string().min(1).max(128),
+          name: z.string().min(1).max(160),
+          url: z.string().min(5).max(1000),
+          rootFolderName: z.string().max(160).optional(),
+          rootFolderId: z.string().max(160).optional(),
+          maxRetries: z.number().int().min(1).max(8).optional(),
+        }),
+      )
+      .max(50),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Lista de fuentes inválida.' });
+    return;
+  }
+  const registered = worker.registerSources(req.uid!, parsed.data.sources);
+  res.json({ registered, total: worker.getSnapshot(req.uid!).registeredSourcesCount ?? registered });
 });
 
 // Protected source connectivity check (BiliVault connector)

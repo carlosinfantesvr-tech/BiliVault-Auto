@@ -28,6 +28,7 @@ export interface MediaDownloadRequest {
   sourceUrl: string;
   targetPath: string;
   externalId: string;
+  signal?: AbortSignal;
   onProgress?: (pct: number, bytesDownloaded: number, totalBytes: number) => void;
 }
 
