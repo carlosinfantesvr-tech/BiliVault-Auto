@@ -88,6 +88,18 @@ export async function createDriveFolder(
   });
 }
 
+const FOLDER_CACHE_TTL_MS = 30 * 60_000;
+const folderPathCache = new Map<
+  string,
+  { value: { rootFolderId: string; targetFolderId: string; folderPath: string }; expiresAt: number }
+>();
+const folderLookupCache = new Map<string, { value: DriveFileInfo; expiresAt: number }>();
+
+export function clearDriveFolderCache(): void {
+  folderPathCache.clear();
+  folderLookupCache.clear();
+}
+
 export async function ensureDriveFolderPath(
   token: string,
   rootFolderName: string,
@@ -95,32 +107,66 @@ export async function ensureDriveFolderPath(
   subcategory?: string,
   rootFolderIdOverride?: string,
 ): Promise<{ rootFolderId: string; targetFolderId: string; folderPath: string }> {
-  let rootFolder: DriveFileInfo;
-  if (rootFolderIdOverride) {
-    rootFolder = await getDriveFileMetadata(token, rootFolderIdOverride);
-  } else {
-    rootFolder = await createDriveFolder(token, rootFolderName || DEFAULT_ROOT_FOLDER);
+  const cleanRootName = clampText(rootFolderName || DEFAULT_ROOT_FOLDER, 120) || DEFAULT_ROOT_FOLDER;
+  const cleanCategory = clampText(category || 'Miscellaneous', 70) || 'Miscellaneous';
+  const cleanSub = clampText(subcategory || '', 70);
+  const pathKey = `${rootFolderIdOverride || cleanRootName}::${cleanCategory.toLowerCase()}::${cleanSub.toLowerCase()}`;
+
+  const cached = folderPathCache.get(pathKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
   }
 
-  const cleanCategory = clampText(category || 'Miscellaneous', 70) || 'Miscellaneous';
-  const categoryFolder = await createDriveFolder(token, cleanCategory, rootFolder.id);
+  let rootFolder: DriveFileInfo;
+  const rootKey = `root::${rootFolderIdOverride || cleanRootName.toLowerCase()}`;
+  const cachedRoot = folderLookupCache.get(rootKey);
+  if (cachedRoot && cachedRoot.expiresAt > Date.now()) {
+    rootFolder = cachedRoot.value;
+  } else {
+    if (rootFolderIdOverride) {
+      rootFolder = await getDriveFileMetadata(token, rootFolderIdOverride);
+    } else {
+      rootFolder = await createDriveFolder(token, cleanRootName);
+    }
+    folderLookupCache.set(rootKey, { value: rootFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
+  }
 
-  let targetFolder = categoryFolder;
-  const cleanSub = clampText(subcategory || '', 70);
+  const catKey = `cat::${rootFolder.id}::${cleanCategory.toLowerCase()}`;
+  let categoryFolder: DriveFileInfo;
+  const cachedCat = folderLookupCache.get(catKey);
+  if (cachedCat && cachedCat.expiresAt > Date.now()) {
+    categoryFolder = cachedCat.value;
+  } else {
+    categoryFolder = await createDriveFolder(token, cleanCategory, rootFolder.id);
+    folderLookupCache.set(catKey, { value: categoryFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
+  }
+
+  let result: { rootFolderId: string; targetFolderId: string; folderPath: string };
   if (cleanSub && cleanSub.toLowerCase() !== cleanCategory.toLowerCase()) {
-    targetFolder = await createDriveFolder(token, cleanSub, categoryFolder.id);
-    return {
+    const subKey = `sub::${categoryFolder.id}::${cleanSub.toLowerCase()}`;
+    let targetFolder: DriveFileInfo;
+    const cachedSub = folderLookupCache.get(subKey);
+    if (cachedSub && cachedSub.expiresAt > Date.now()) {
+      targetFolder = cachedSub.value;
+    } else {
+      targetFolder = await createDriveFolder(token, cleanSub, categoryFolder.id);
+      folderLookupCache.set(subKey, { value: targetFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
+    }
+    result = {
       rootFolderId: rootFolder.id,
       targetFolderId: targetFolder.id,
       folderPath: `${rootFolder.name}/${cleanCategory}/${cleanSub}`,
     };
+  } else {
+    result = {
+      rootFolderId: rootFolder.id,
+      targetFolderId: categoryFolder.id,
+      folderPath: `${rootFolder.name}/${cleanCategory}`,
+    };
   }
 
-  return {
-    rootFolderId: rootFolder.id,
-    targetFolderId: categoryFolder.id,
-    folderPath: `${rootFolder.name}/${cleanCategory}`,
-  };
+  folderPathCache.set(pathKey, { value: result, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
+  return result;
 }
 
 export async function findExistingVideoByExternalId(
@@ -270,9 +316,11 @@ export async function uploadFileResumableToDrive(params: {
     throw new Error('Google Drive no devolvió URL de sesión reanudable.');
   }
 
-  // Step 2: upload in 16 MiB chunks with true byte-level resumable recovery on transient errors
-  const chunkSize = 16 * 1024 * 1024;
+  // Step 2: upload in 4 MiB chunks (multiple of 256 KiB) with a reusable buffer
+  // so progress % and MB/s update smoothly without buffering whole videos in RAM.
+  const chunkSize = 4 * 1024 * 1024;
   const maxChunkRetries = 3;
+  const reusableBuffer = Buffer.allocUnsafe(Math.min(chunkSize, totalBytes));
 
   const queryCommittedOffset = async (): Promise<{ offset: number; completedMeta?: DriveFileInfo }> => {
     const probeRes = await fetch(uploadUrl, {
@@ -315,9 +363,8 @@ export async function uploadFileResumableToDrive(params: {
       }
 
       const len = Math.min(chunkSize, totalBytes - offset);
-      const buffer = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buffer, 0, len, offset);
-      const slice = bytesRead === len ? buffer : buffer.subarray(0, bytesRead);
+      const bytesRead = fs.readSync(fd, reusableBuffer, 0, len, offset);
+      const slice = reusableBuffer.subarray(0, bytesRead);
       const end = offset + slice.length - 1;
 
       try {

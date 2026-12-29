@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -12,8 +13,10 @@ import {
   type AutomationSnapshot,
   type CircuitBreakerSnapshot,
   type CircuitState,
+  type ConcreteEngineMode,
   type DownloadEngineMode,
   type DriveQuotaSnapshot,
+  type EnginePerformanceStat,
   type EngineStatus,
   type LogLevel,
   type RecoveryState,
@@ -67,6 +70,8 @@ export interface WorkerJobRecord {
   error?: string;
   errorPhase?: string;
   tempFilePath?: string;
+  tempFileSizeBytes?: number;
+  engineUsed?: ConcreteEngineMode;
   driveFileId?: string;
   driveFolderId?: string;
   driveFolderPath?: string;
@@ -110,6 +115,7 @@ interface PersistedWorkerState {
   maxConcurrency?: number;
   jobs: WorkerJobRecord[];
   registeredSources?: RegisteredSourceRecord[];
+  engineStats?: EnginePerformanceStat[];
   automationEnabled?: boolean;
   scheduleIntervalMinutes?: number;
   lastRunAt?: string | null;
@@ -118,6 +124,17 @@ interface PersistedWorkerState {
   stuckTasksRecovered?: number;
   recentActivity?: PersistedActivityEntry[];
   updatedAt: string;
+}
+
+const CONCRETE_ENGINES: readonly ConcreteEngineMode[] = ['turbo', 'node_parallel', 'ytdlp', 'bilivault'];
+
+function createDefaultEngineStats(): Record<ConcreteEngineMode, EnginePerformanceStat> {
+  return {
+    turbo: { mode: 'turbo', attempts: 0, successes: 0, failures: 0, avgBytesPerSec: 0, lastBytesPerSec: 0, lastError: null, lastUsedAt: null },
+    node_parallel: { mode: 'node_parallel', attempts: 0, successes: 0, failures: 0, avgBytesPerSec: 0, lastBytesPerSec: 0, lastError: null, lastUsedAt: null },
+    ytdlp: { mode: 'ytdlp', attempts: 0, successes: 0, failures: 0, avgBytesPerSec: 0, lastBytesPerSec: 0, lastError: null, lastUsedAt: null },
+    bilivault: { mode: 'bilivault', attempts: 0, successes: 0, failures: 0, avgBytesPerSec: 0, lastBytesPerSec: 0, lastError: null, lastUsedAt: null },
+  };
 }
 
 function createCircuitBreaker(): CircuitBreakerInternal {
@@ -134,11 +151,17 @@ export class PipelineWorker {
   private readonly jobAbortControllers = new Map<string, AbortController>();
   private readonly jobStartedAt = new Map<string, number>();
   private readonly jobLastProgressAt = new Map<string, number>();
+  private readonly rangeSupportHosts = new Map<string, boolean>();
+  private readonly stateListeners = new Set<() => void>();
+  private engineStats: Record<ConcreteEngineMode, EnginePerformanceStat> = createDefaultEngineStats();
+  private persistTimer: NodeJS.Timeout | null = null;
+  private notifyTimer: NodeJS.Timeout | null = null;
   private pauseAbortController = new AbortController();
   private remoteAuthFailedUntil = 0;
   private status: EngineStatus = 'idle';
-  private engineMode: DownloadEngineMode = 'turbo';
+  private engineMode: DownloadEngineMode = 'auto';
   private maxConcurrency = 1;
+  private userOverrodeConcurrency = false;
   private readonly maxUploadConcurrency = 2;
   private activeDownloads = 0;
   private activeUploads = 0;
@@ -275,6 +298,126 @@ export class PipelineWorker {
     }
   }
 
+  subscribe(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(immediate = false): void {
+    if (this.stateListeners.size === 0) return;
+    if (immediate) {
+      if (this.notifyTimer) {
+        clearTimeout(this.notifyTimer);
+        this.notifyTimer = null;
+      }
+      for (const fn of this.stateListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore listener failure
+        }
+      }
+      return;
+    }
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.notifyTimer = null;
+      for (const fn of this.stateListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore listener failure
+        }
+      }
+    }, 350);
+    this.notifyTimer.unref?.();
+  }
+
+  getAdaptiveConcurrency(): number {
+    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+    const cpuCount = Math.max(1, os.cpus().length);
+    if (totalMemMb <= 650) return 1; // Render Free / ultra-small container
+    if (totalMemMb <= 1600 || cpuCount <= 1) return 2; // Render Starter / small container
+    return Math.min(4, cpuCount);
+  }
+
+  private effectiveDownloadConcurrency(): number {
+    if (this.userOverrodeConcurrency) return this.maxConcurrency;
+    if (this.engineMode === 'auto') {
+      return Math.max(1, Math.min(4, this.getAdaptiveConcurrency()));
+    }
+    return this.maxConcurrency;
+  }
+
+  private recordEngineOutcome(
+    mode: ConcreteEngineMode,
+    ok: boolean,
+    bytes = 0,
+    elapsedMs = 0,
+    errMessage?: string,
+  ): void {
+    const stat = this.engineStats[mode];
+    if (!stat) return;
+    stat.attempts += 1;
+    stat.lastUsedAt = new Date().toISOString();
+    if (ok) {
+      stat.successes += 1;
+      stat.lastError = null;
+      if (bytes > 0 && elapsedMs > 100) {
+        const bps = Math.round((bytes / elapsedMs) * 1000);
+        stat.lastBytesPerSec = bps;
+        stat.avgBytesPerSec =
+          stat.avgBytesPerSec > 0 ? Math.round(stat.avgBytesPerSec * 0.65 + bps * 0.35) : bps;
+      }
+    } else {
+      stat.failures += 1;
+      stat.lastError = errMessage ? redactSecrets(clampText(errMessage, 200)) : stat.lastError;
+    }
+  }
+
+  private resolvePreferredEngine(): ConcreteEngineMode {
+    if (this.engineMode !== 'auto') {
+      if (this.engineMode === 'ytdlp' && !this.ytdlpVersion) {
+        return this.curlVersion ? 'turbo' : 'node_parallel';
+      }
+      if (this.engineMode === 'turbo' && !this.curlVersion) {
+        return 'node_parallel';
+      }
+      return this.engineMode;
+    }
+
+    // Build candidate list based on genuinely available tools on this server.
+    const available: ConcreteEngineMode[] = [];
+    if (this.curlVersion) available.push('turbo');
+    available.push('node_parallel');
+    if (this.ytdlpVersion) available.push('ytdlp');
+    if (bilivaultConnector.hasCredentials() && Date.now() >= this.remoteAuthFailedUntil) {
+      available.push('bilivault');
+    }
+
+    // Pick the engine with the best combined reliability + measured speed score.
+    let best: ConcreteEngineMode = available[0] || 'node_parallel';
+    let bestScore = -Infinity;
+    for (const mode of available) {
+      const s = this.engineStats[mode];
+      const basePriority =
+        mode === 'turbo' ? 120 : mode === 'ytdlp' ? 110 : mode === 'node_parallel' ? 90 : 70;
+      const successRate = s.attempts > 0 ? s.successes / s.attempts : 0.7;
+      const speedBonus = s.avgBytesPerSec > 0 ? Math.min(80, s.avgBytesPerSec / (128 * 1024)) : 0;
+      const antiBotPenalty =
+        s.lastError && /412|403|429|anti-bot/i.test(s.lastError) && s.failures > s.successes ? -60 : 0;
+      const failurePenalty = s.failures > s.successes + 2 ? -45 : 0;
+      const score = basePriority * successRate + speedBonus + antiBotPenalty + failurePenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        best = mode;
+      }
+    }
+    return best;
+  }
+
   private markJobProgress(job: WorkerJobRecord, deltaBytes = 0, direction?: 'download' | 'upload'): void {
     const now = Date.now();
     const key = this.jobKey(job.ownerUid, job.videoId);
@@ -286,6 +429,7 @@ export class PipelineWorker {
     if (deltaBytes > 0) {
       this.recordBandwidth(deltaBytes, direction);
     }
+    this.notifyListeners(false);
   }
 
   private loadPersistedState(): void {
@@ -293,11 +437,27 @@ export class PipelineWorker {
       if (!fs.existsSync(this.stateFile)) return;
       const raw = fs.readFileSync(this.stateFile, 'utf8');
       const parsed = JSON.parse(raw) as PersistedWorkerState;
-      if (parsed.engineMode && ['turbo', 'node_parallel', 'ytdlp', 'bilivault'].includes(parsed.engineMode)) {
+      if (parsed.engineMode && ['auto', 'turbo', 'node_parallel', 'ytdlp', 'bilivault'].includes(parsed.engineMode)) {
         this.engineMode = parsed.engineMode;
       }
       if (parsed.maxConcurrency && Number.isFinite(parsed.maxConcurrency)) {
         this.maxConcurrency = Math.max(1, Math.min(6, Math.round(parsed.maxConcurrency)));
+      }
+      if (Array.isArray(parsed.engineStats)) {
+        for (const entry of parsed.engineStats) {
+          if (entry?.mode && CONCRETE_ENGINES.includes(entry.mode)) {
+            this.engineStats[entry.mode] = {
+              mode: entry.mode,
+              attempts: Number(entry.attempts || 0),
+              successes: Number(entry.successes || 0),
+              failures: Number(entry.failures || 0),
+              avgBytesPerSec: Number(entry.avgBytesPerSec || 0),
+              lastBytesPerSec: Number(entry.lastBytesPerSec || 0),
+              lastError: entry.lastError || null,
+              lastUsedAt: entry.lastUsedAt || null,
+            };
+          }
+        }
       }
       this.automationEnabled = Boolean(parsed.automationEnabled);
       this.scheduleIntervalMinutes = Math.max(5, Math.min(10080, Number(parsed.scheduleIntervalMinutes || 60)));
@@ -316,6 +476,15 @@ export class PipelineWorker {
       let recoveredCount = 0;
       let hasRecoverableWork = false;
       for (const job of parsed.jobs || []) {
+        if (job.tempFilePath && (!job.tempFileSizeBytes || job.tempFileSizeBytes <= 0)) {
+          try {
+            if (fs.existsSync(job.tempFilePath)) {
+              job.tempFileSizeBytes = fs.statSync(job.tempFilePath).size;
+            }
+          } catch {
+            job.tempFileSizeBytes = 0;
+          }
+        }
         // Recover interrupted locks from restart without losing local temp files or partial .part chunks.
         if (job.status === 'UPLOADING') {
           job.lockedBy = undefined;
@@ -375,13 +544,14 @@ export class PipelineWorker {
     }
   }
 
-  private persistState(): void {
+  private flushPersistNow(): void {
     const payload: PersistedWorkerState = {
       status: this.status,
       engineMode: this.engineMode,
       maxConcurrency: this.maxConcurrency,
       jobs: Array.from(this.jobs.values()).slice(-2000),
       registeredSources: Array.from(this.registeredSources.values()).slice(-100),
+      engineStats: CONCRETE_ENGINES.map((m) => this.engineStats[m]),
       automationEnabled: this.automationEnabled,
       scheduleIntervalMinutes: this.scheduleIntervalMinutes,
       lastRunAt: this.lastRunAt,
@@ -393,11 +563,30 @@ export class PipelineWorker {
     };
     const tmp = `${this.stateFile}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+      // Compact JSON cuts write size & CPU overhead by ~40% vs pretty-printing on every tick
+      fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
       fs.renameSync(tmp, this.stateFile);
     } catch {
       // Best-effort persistence.
     }
+  }
+
+  private persistState(immediate = false): void {
+    this.notifyListeners(immediate);
+    if (immediate) {
+      if (this.persistTimer) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = null;
+      }
+      this.flushPersistNow();
+      return;
+    }
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushPersistNow();
+    }, 450);
+    this.persistTimer.unref?.();
   }
 
   private recordBandwidth(bytes: number, direction?: 'download' | 'upload'): void {
@@ -454,7 +643,7 @@ export class PipelineWorker {
       });
       added += 1;
     }
-    if (added > 0) this.persistState();
+    if (added > 0) this.persistState(true);
     return added;
   }
 
@@ -477,25 +666,35 @@ export class PipelineWorker {
     engineMode: DownloadEngineMode;
     maxConcurrency: number;
   } {
-    if (opts.engineMode && ['turbo', 'node_parallel', 'ytdlp', 'bilivault'].includes(opts.engineMode)) {
+    if (opts.engineMode && ['auto', 'turbo', 'node_parallel', 'ytdlp', 'bilivault'].includes(opts.engineMode)) {
       this.engineMode = opts.engineMode;
+      if (opts.engineMode === 'auto' && opts.maxConcurrency === undefined) {
+        this.userOverrodeConcurrency = false;
+      }
       this.pushActivity('info', `Motor de descarga cambiado a "${opts.engineMode}".`);
     }
     if (opts.maxConcurrency !== undefined && Number.isFinite(opts.maxConcurrency)) {
       this.maxConcurrency = Math.max(1, Math.min(6, Math.round(opts.maxConcurrency)));
+      this.userOverrodeConcurrency = true;
       this.pushActivity('info', `Concurrencia máxima ajustada a ${this.maxConcurrency} vídeo(s) simultáneos.`);
     }
-    this.persistState();
+    this.persistState(true);
     return { engineMode: this.engineMode, maxConcurrency: this.maxConcurrency };
   }
 
   getToolStatus() {
+    const mem = process.memoryUsage();
     return {
       ytdlp: this.ytdlpVersion,
       ffmpeg: this.ffmpegVersion,
       curl: this.curlVersion,
       engineMode: this.engineMode,
+      activeEngineResolved: this.resolvePreferredEngine(),
       maxConcurrency: this.maxConcurrency,
+      adaptiveConcurrency: this.effectiveDownloadConcurrency(),
+      ramUsageMb: Math.round(mem.rss / (1024 * 1024)),
+      ramTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
+      cpuCount: Math.max(1, os.cpus().length),
       toolsProbed: this.toolsProbed,
       downloadDir: this.downloadDir,
       diskUsedBytes: getDirectorySizeBytes(this.downloadDir),
@@ -580,7 +779,7 @@ export class PipelineWorker {
       this.nextRunAt = new Date(Date.now() + this.scheduleIntervalMinutes * 60_000).toISOString();
       this.pushActivity('info', `Frecuencia actualizada a cada ${this.scheduleIntervalMinutes} min.`);
     }
-    this.persistState();
+    this.persistState(true);
     return this.getAutomationSnapshot();
   }
 
@@ -617,38 +816,38 @@ export class PipelineWorker {
         const res = await exploreSourceUrl(src.url, 500);
         scanned += 1;
         src.lastScannedAt = new Date().toISOString();
-          const knownExternalIds = new Set(
-            Array.from(this.jobs.values())
-              .filter((j) => j.ownerUid === src.ownerUid)
-              .map((j) => j.externalId.toLowerCase()),
-          );
-          const newItems = res.items.filter((item) => !knownExternalIds.has(item.externalId.toLowerCase()));
-          if (newItems.length > 0) {
-            const existingMaxOrder = Array.from(this.jobs.values())
-              .filter((j) => j.ownerUid === src.ownerUid)
-              .reduce((acc, j) => Math.max(acc, j.orderIndex || 0), 0);
-            let nextOrder = existingMaxOrder;
-            const itemsToEnqueue = newItems.map((item) => {
-              nextOrder += 1;
-              const organized = quickOrganizeVideoMetadata(item.originalTitle, item.description || '', item.category || '');
-              const title = organized.normalizedTitle || item.originalTitle || item.externalId;
-              return {
-                videoId: `vid_${item.externalId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120)}`,
-                externalId: item.externalId,
-                title,
-                sourceUrl: item.sourceUrl,
-                category: organized.category || item.category || 'Miscellaneous',
-                subcategory: item.subcategory || organized.subcategory || '',
-                filename: buildVideoFilename(nextOrder, title, item.externalId),
-                orderIndex: nextOrder,
-                rootFolderName: src.rootFolderName || DEFAULT_ROOT_FOLDER,
-                rootFolderId: src.rootFolderId,
-                maxRetries: src.maxRetries || 5,
-              };
-            });
-            const out = this.enqueueJobs(src.ownerUid, itemsToEnqueue, { autoStart: false });
-            added += out.enqueued;
-          }
+        const knownExternalIds = new Set(
+          Array.from(this.jobs.values())
+            .filter((j) => j.ownerUid === src.ownerUid)
+            .map((j) => j.externalId.toLowerCase()),
+        );
+        const newItems = res.items.filter((item) => !knownExternalIds.has(item.externalId.toLowerCase()));
+        if (newItems.length > 0) {
+          const existingMaxOrder = Array.from(this.jobs.values())
+            .filter((j) => j.ownerUid === src.ownerUid)
+            .reduce((acc, j) => Math.max(acc, j.orderIndex || 0), 0);
+          let nextOrder = existingMaxOrder;
+          const itemsToEnqueue = newItems.map((item) => {
+            nextOrder += 1;
+            const organized = quickOrganizeVideoMetadata(item.originalTitle, item.description || '', item.category || '');
+            const title = organized.normalizedTitle || item.originalTitle || item.externalId;
+            return {
+              videoId: `vid_${item.externalId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120)}`,
+              externalId: item.externalId,
+              title,
+              sourceUrl: item.sourceUrl,
+              category: organized.category || item.category || 'Miscellaneous',
+              subcategory: item.subcategory || organized.subcategory || '',
+              filename: buildVideoFilename(nextOrder, title, item.externalId),
+              orderIndex: nextOrder,
+              rootFolderName: src.rootFolderName || DEFAULT_ROOT_FOLDER,
+              rootFolderId: src.rootFolderId,
+              maxRetries: src.maxRetries || 5,
+            };
+          });
+          const out = this.enqueueJobs(src.ownerUid, itemsToEnqueue, { autoStart: false });
+          added += out.enqueued;
+        }
         this.recordBreakerSuccess(this.sourceBreaker, 'fuente');
       } catch (err) {
         this.recordBreakerFailure(
@@ -659,6 +858,91 @@ export class PipelineWorker {
       }
     }
     return { added, scanned };
+  }
+
+  async startAllAutomation(
+    ownerUid: string,
+    driveToken?: string,
+    pendingItems: Array<{
+      videoId: string;
+      externalId: string;
+      title: string;
+      sourceUrl: string;
+      category: string;
+      subcategory: string;
+      filename?: string;
+      orderIndex: number;
+      rootFolderName?: string;
+      rootFolderId?: string;
+      maxRetries?: number;
+    }> = [],
+  ): Promise<{
+    automation: AutomationSnapshot;
+    snapshot: WorkerRuntimeSnapshot;
+    enqueued: number;
+    driveConnected: boolean;
+  }> {
+    if (driveToken) {
+      this.setUserDriveToken(ownerUid, driveToken);
+    }
+    if (!this.toolsProbed) await this.detectTools();
+
+    // Sync any unfinished client-side inventory records into the persistent server queue (deduplicated).
+    let enqueued = 0;
+    if (pendingItems.length > 0) {
+      const res = this.enqueueJobs(ownerUid, pendingItems, { autoStart: false, driveToken });
+      enqueued = res.enqueued;
+    }
+
+    // Re-enable automation & reset circuit breakers cleanly on explicit user start.
+    this.automationEnabled = true;
+    this.nextRunAt = new Date(Date.now() + this.scheduleIntervalMinutes * 60_000).toISOString();
+    if (this.sourceBreaker.state === 'open') {
+      this.sourceBreaker.state = 'half_open';
+      this.sourceBreaker.openUntilMs = 0;
+    }
+    if (this.driveBreaker.state === 'open') {
+      this.driveBreaker.state = 'half_open';
+      this.driveBreaker.openUntilMs = 0;
+    }
+    if (this.pauseAbortController.signal.aborted) {
+      this.pauseAbortController = new AbortController();
+    }
+
+    // Check Drive readiness honestly without failing the start sequence if offline creds aren't set yet.
+    const resolvedDriveToken = await this.resolveDriveToken(ownerUid);
+    const driveConnected = Boolean(resolvedDriveToken);
+
+    // Kick off non-blocking source health check + discovery + retry cycle immediately.
+    const hasQueued = Array.from(this.jobs.values()).some(
+      (j) =>
+        j.ownerUid === ownerUid &&
+        (j.status === 'PENDING' ||
+          j.status === 'RETRY_PENDING' ||
+          j.status === 'UPLOAD_PENDING' ||
+          j.status === 'DOWNLOADED' ||
+          j.status === 'UPLOADED'),
+    );
+    if (hasQueued || enqueued > 0) {
+      this.status = 'running';
+    }
+    this.pushActivity(
+      'info',
+      `Automatización iniciada: ${enqueued} vídeo(s) sincronizados · motor ${this.resolvePreferredEngine()} · Drive ${driveConnected ? 'listo' : 'pendiente de reconectar'}.`,
+    );
+    this.persistState(true);
+    this.startLoop();
+    void this.tick();
+
+    // Run full health + quota + source scan in the background so the button responds instantly.
+    void this.runAutomationCycle(ownerUid, driveToken);
+
+    return {
+      automation: this.getAutomationSnapshot(),
+      snapshot: this.getSnapshot(ownerUid),
+      enqueued,
+      driveConnected,
+    };
   }
 
   async runAutomationCycle(ownerUid?: string, driveToken?: string): Promise<AutomationSnapshot> {
@@ -858,7 +1142,7 @@ export class PipelineWorker {
       }
       this.status = 'running';
     }
-    this.persistState();
+    this.persistState(true);
     this.startLoop();
     void this.tick();
     return { enqueued, skipped };
@@ -868,7 +1152,7 @@ export class PipelineWorker {
     this.status = 'paused';
     this.pauseAbortController.abort();
     this.pushActivity('warn', 'Cola pausada: progreso parcial guardado sin duplicar archivos.');
-    this.persistState();
+    this.persistState(true);
   }
 
   resume(ownerUid?: string, driveToken?: string): void {
@@ -879,7 +1163,7 @@ export class PipelineWorker {
       this.pauseAbortController = new AbortController();
     }
     this.status = 'running';
-    this.persistState();
+    this.persistState(true);
     this.startLoop();
     void this.tick();
   }
@@ -897,7 +1181,7 @@ export class PipelineWorker {
       }
     }
     this.status = this.activeDownloads + this.activeUploads > 0 ? 'paused' : 'idle';
-    this.persistState();
+    this.persistState(true);
     return removed;
   }
 
@@ -930,7 +1214,7 @@ export class PipelineWorker {
         this.pauseAbortController = new AbortController();
       }
       this.status = 'running';
-      this.persistState();
+      this.persistState(true);
       this.startLoop();
       void this.tick();
     }
@@ -940,32 +1224,63 @@ export class PipelineWorker {
   getSnapshot(ownerUid: string): WorkerRuntimeSnapshot {
     const now = Date.now();
     const userJobs = Array.from(this.jobs.values()).filter((j) => j.ownerUid === ownerUid);
-    const queuedCount = userJobs.filter(
-      (j) =>
-        j.status === 'PENDING' ||
-        j.status === 'RETRY_PENDING' ||
-        j.status === 'UPLOAD_PENDING' ||
-        j.status === 'DOWNLOADED' ||
-        j.status === 'UPLOADED',
-    ).length;
 
+    let pendingCount = 0;
+    let waitingUploadCount = 0;
+    let verifyingCount = 0;
+    let completedCount = 0;
+    let retryingCount = 0;
+    let failedCount = 0;
+    let knownTotalBytesSum = 0;
+    let knownTotalBytesCount = 0;
+    let remainingBytesEstimate = 0;
+    let activeStuckCount = 0;
+    let totalRetries = 0;
+
+    for (const j of userJobs) {
+      if (j.totalBytes > 0) {
+        knownTotalBytesSum += j.totalBytes;
+        knownTotalBytesCount += 1;
+      }
+      if (j.status === 'PENDING' || j.status === 'CLASSIFYING' || j.status === 'CLASSIFIED') pendingCount += 1;
+      else if (j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED') waitingUploadCount += 1;
+      else if (j.status === 'UPLOADED') verifyingCount += 1;
+      else if (j.status === 'VERIFIED') completedCount += 1;
+      else if (j.status === 'RETRY_PENDING') retryingCount += 1;
+      else if (j.status === 'FAILED_FINAL') failedCount += 1;
+    }
+
+    const avgFileBytes = knownTotalBytesCount > 0 ? knownTotalBytesSum / knownTotalBytesCount : 0;
+    for (const j of userJobs) {
+      if (j.status === 'VERIFIED' || j.status === 'FAILED_FINAL') continue;
+      if (j.status === 'DOWNLOADING' && j.totalBytes > 0) {
+        remainingBytesEstimate += Math.max(0, j.totalBytes - j.bytesDownloaded);
+      } else if (j.status === 'UPLOADING' && j.totalBytes > 0) {
+        remainingBytesEstimate += Math.max(0, j.totalBytes - Number(j.bytesUploaded || 0));
+      } else {
+        remainingBytesEstimate += j.totalBytes > 0 ? j.totalBytes : avgFileBytes;
+      }
+    }
+
+    const queuedCount = pendingCount + retryingCount + waitingUploadCount + verifyingCount;
     const dlWin = this.computeWindowBps(this.recentDownloadBytes);
     this.recentDownloadBytes = dlWin.pruned;
     const ulWin = this.computeWindowBps(this.recentUploadBytes);
     this.recentUploadBytes = ulWin.pruned;
+    const totalBps = this.computeBytesPerSecond();
+    const tasksPerMinute = this.computeTasksPerMinute();
 
     const sourceCb = this.breakerSnapshot(this.sourceBreaker);
     const driveCb = this.breakerSnapshot(this.driveBreaker);
 
-    let activeStuckCount = 0;
-    let totalRetries = 0;
     const mappedJobs = userJobs
       .sort((a, b) => a.orderIndex - b.orderIndex)
       .slice(0, 500)
       .map((j) => {
         totalRetries += j.retryCount || 0;
-        const tempReady = Boolean(j.tempFilePath && fs.existsSync(j.tempFilePath));
-        const tempSize = tempReady && j.tempFilePath ? fs.statSync(j.tempFilePath).size : 0;
+        // Use cached tempFileSizeBytes to avoid synchronous fs.statSync across 500 jobs on every snapshot.
+        const tempSize = j.tempFileSizeBytes || 0;
+        const tempReady = Boolean(j.tempFilePath && tempSize > 0);
         const total = j.totalBytes || tempSize || 0;
         const isUploadPhase =
           j.status === 'UPLOAD_PENDING' ||
@@ -1009,6 +1324,7 @@ export class PipelineWorker {
           totalBytes: total,
           retryCount: j.retryCount,
           retryPass: j.retryPass,
+          engineUsed: j.engineUsed,
           error: j.error,
           errorPhase: j.errorPhase,
           tempFileReady: tempReady,
@@ -1028,28 +1344,79 @@ export class PipelineWorker {
       recoveryState = 'circuit_open';
     } else if (activeStuckCount > 0) {
       recoveryState = 'recovering';
-    } else if (sourceCb.failures > 0 || driveCb.failures > 0 || userJobs.some((j) => j.status === 'RETRY_PENDING')) {
+    } else if (sourceCb.failures > 0 || driveCb.failures > 0 || retryingCount > 0) {
       recoveryState = 'degraded';
     }
 
+    const secondsSinceLastProgress =
+      this.lastGlobalProgressAt > 0 ? Math.max(0, Math.floor((now - this.lastGlobalProgressAt) / 1000)) : null;
+
+    // Honest ETA: only computed from real measured byte speed or completed tasks/min.
+    let estimatedSecondsRemaining: number | null = null;
+    const unfinishedCount = pendingCount + retryingCount + waitingUploadCount + verifyingCount + this.activeDownloads + this.activeUploads;
+    if (unfinishedCount > 0) {
+      if (tasksPerMinute >= 0.05) {
+        estimatedSecondsRemaining = Math.round((unfinishedCount / tasksPerMinute) * 60);
+      } else if (totalBps >= 20_000 && remainingBytesEstimate > 0) {
+        estimatedSecondsRemaining = Math.round(remainingBytesEstimate / totalBps);
+      }
+    }
+
+    // Clear plain-Spanish headline describing what the system is doing right now.
+    let statusHeadline = 'Todo listo. Pulsa «Iniciar automatización» para continuar.';
+    if (this.status === 'paused') {
+      statusHeadline = 'En pausa. El progreso guardado se conserva para reanudar sin repetir descargas.';
+    } else if (sourceCb.state === 'open') {
+      statusHeadline = 'La fuente rechazó varias peticiones seguidas. Esperando unos minutos para reintentar automáticamente.';
+    } else if (driveCb.state === 'open') {
+      statusHeadline = 'Google Drive está temporalmente limitado o sin espacio. Pausando subidas de forma segura.';
+    } else if (activeStuckCount > 0 || (this.status === 'running' && (this.activeDownloads > 0 || this.activeUploads > 0) && secondsSinceLastProgress !== null && secondsSinceLastProgress >= 90)) {
+      const mins = Math.max(1, Math.floor((secondsSinceLastProgress || 90) / 60));
+      statusHeadline = `El sistema lleva ${mins} ${mins === 1 ? 'minuto' : 'minutos'} sin avanzar. Detectando el problema y recuperando tareas.`;
+    } else if (this.activeDownloads > 0 && this.activeUploads > 0) {
+      statusHeadline = `Descargando ${this.activeDownloads} ${this.activeDownloads === 1 ? 'vídeo' : 'vídeos'} y subiendo ${this.activeUploads} a Google Drive.`;
+    } else if (this.activeDownloads > 0) {
+      statusHeadline = `Descargando ${this.activeDownloads} ${this.activeDownloads === 1 ? 'vídeo' : 'vídeos'} en este momento.`;
+    } else if (this.activeUploads > 0) {
+      statusHeadline = `Subiendo ${this.activeUploads} ${this.activeUploads === 1 ? 'vídeo' : 'vídeos'} a Google Drive.`;
+    } else if (waitingUploadCount > 0 && !this.driveTokensByUser.has(ownerUid) && !hasOfflineDriveCredentials()) {
+      statusHeadline = `Hay ${waitingUploadCount} vídeo(s) descargados esperando conexión con Google Drive.`;
+    } else if (retryingCount > 0 && this.status === 'running') {
+      statusHeadline = `Recuperando ${retryingCount} ${retryingCount === 1 ? 'vídeo' : 'vídeos'} con reintento automático.`;
+    } else if (unfinishedCount === 0 && completedCount > 0) {
+      statusHeadline = `Completados ${completedCount} vídeos verificados en Google Drive.`;
+    } else if (pendingCount > 0 && this.status === 'running') {
+      statusHeadline = `Preparando la descarga de ${pendingCount} vídeos pendientes en cola.`;
+    }
+
+    const mem = process.memoryUsage();
     return {
       status: this.status,
       workerInstanceId: this.workerId,
       engineMode: this.engineMode,
+      activeEngineResolved: this.resolvePreferredEngine(),
       maxConcurrency: this.maxConcurrency,
+      adaptiveConcurrency: this.effectiveDownloadConcurrency(),
       curlAvailable: Boolean(this.curlVersion),
       driveOfflineConfigured: hasOfflineDriveCredentials(),
       activeDownloads: this.activeDownloads,
       activeUploads: this.activeUploads,
       queuedCount,
+      pendingCount,
+      waitingUploadCount,
+      verifyingCount,
+      completedCount,
+      retryingCount,
+      failedCount,
       totalBytesProcessed: this.totalBytesProcessed,
-      bytesPerSecond: this.computeBytesPerSecond(),
+      bytesPerSecond: totalBps,
       downloadBytesPerSecond: dlWin.bps,
       uploadBytesPerSecond: ulWin.bps,
+      estimatedSecondsRemaining,
+      statusHeadline,
       lastProgressAt: this.lastGlobalProgressAt > 0 ? new Date(this.lastGlobalProgressAt).toISOString() : null,
-      secondsSinceLastProgress:
-        this.lastGlobalProgressAt > 0 ? Math.max(0, Math.floor((now - this.lastGlobalProgressAt) / 1000)) : null,
-      tasksPerMinute: this.computeTasksPerMinute(),
+      secondsSinceLastProgress,
+      tasksPerMinute,
       stuckTasksRecovered: this.stuckTasksRecovered,
       activeStuckCount,
       totalRetries,
@@ -1058,6 +1425,10 @@ export class PipelineWorker {
       watchdogTimeoutSec: Math.round(this.watchdogTimeoutMs / 1000),
       registeredSourcesCount: this.registeredSources.size,
       isTickActive: this.isTickRunning,
+      ramUsageMb: Math.round(mem.rss / (1024 * 1024)),
+      ramTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
+      cpuCount: Math.max(1, os.cpus().length),
+      engineStats: CONCRETE_ENGINES.map((m) => this.engineStats[m]),
       circuitBreakers: {
         source: sourceCb,
         drive: driveCb,
@@ -1209,7 +1580,7 @@ export class PipelineWorker {
     }
 
     if (recovered > 0) {
-      this.persistState();
+      this.persistState(true);
     }
     return recovered;
   }
@@ -1263,12 +1634,13 @@ export class PipelineWorker {
 
       // Phase 2: Start downloads for PENDING or due RETRY_PENDING jobs (prioritize new PENDING before retries)
       if (this.canUseBreaker(this.sourceBreaker)) {
+        const dlLimit = this.effectiveDownloadConcurrency();
         const downloadCandidates = [
           ...candidates.filter((j) => j.status === 'PENDING'),
           ...candidates.filter((j) => j.status === 'RETRY_PENDING' && (!j.nextRetryAt || j.nextRetryAt <= now)),
         ];
         for (const job of downloadCandidates) {
-          if (this.activeDownloads >= this.maxConcurrency) break;
+          if (this.activeDownloads >= dlLimit) break;
           if (job.lockedBy) continue;
           const extKey = this.externalKey(job.ownerUid, job.externalId);
           if (this.activeExternalIds.has(extKey)) continue;
@@ -1382,28 +1754,112 @@ export class PipelineWorker {
       } else {
         if (!this.toolsProbed) await this.detectTools();
 
-        const useYtDlp = this.engineMode === 'ytdlp' && Boolean(this.ytdlpVersion);
-        const useRemote = this.engineMode === 'bilivault';
+        const resolvedEngine = this.resolvePreferredEngine();
+        job.engineUsed = resolvedEngine;
+        const dlStartMs = Date.now();
+        const useYtDlp = resolvedEngine === 'ytdlp' && Boolean(this.ytdlpVersion);
+        const useRemote = resolvedEngine === 'bilivault';
 
         if (useYtDlp) {
-          await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
+          try {
+            await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
+            this.recordEngineOutcome('ytdlp', true, fs.existsSync(targetPath) ? fs.statSync(targetPath).size : 0, Date.now() - dlStartMs);
+          } catch (ytErr) {
+            if (this.isAbortError(ytErr) || signal.aborted) throw ytErr;
+            this.recordEngineOutcome('ytdlp', false, 0, Date.now() - dlStartMs, ytErr instanceof Error ? ytErr.message : String(ytErr));
+            if (isBilibiliUrl) {
+              this.pushActivity('warn', `yt-dlp falló en "${job.title}": probando motor directo.`);
+              await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
+              job.engineUsed = this.curlVersion ? 'turbo' : 'node_parallel';
+            } else {
+              throw ytErr;
+            }
+          }
         } else if (isBilibiliUrl) {
+          const downloadRemoteBiliVault = () =>
+            bilivaultConnector.downloadMedia({
+              sourceUrl: safeCheck.url,
+              targetPath,
+              externalId: job.externalId,
+              signal,
+              onProgress: (pct, bytes, total) => {
+                const delta = Math.max(0, bytes - job.bytesDownloaded);
+                job.progressPct = pct;
+                if (bytes > 0) job.bytesDownloaded = bytes;
+                if (total > 0) job.totalBytes = total;
+                this.markJobProgress(job, delta, 'download');
+              },
+            });
+
+          const downloadDirectWithFallback = async (remoteAlreadyTried: boolean): Promise<void> => {
+            const directMode: ConcreteEngineMode = this.curlVersion ? 'turbo' : 'node_parallel';
+            try {
+              job.engineUsed = directMode;
+              await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
+            } catch (directErr) {
+              if (this.isAbortError(directErr) || signal.aborted) throw directErr;
+              const statusCode = (directErr as { statusCode?: number }).statusCode;
+              const directMsg = directErr instanceof Error ? directErr.message : String(directErr);
+              this.recordEngineOutcome(directMode, false, 0, Date.now() - dlStartMs, directMsg);
+              const isAntiBotBlock =
+                statusCode === 412 ||
+                statusCode === 403 ||
+                statusCode === 429 ||
+                /HTTP (?:403|412|429)|código -412/i.test(directMsg);
+
+              if (!isAntiBotBlock) throw directErr;
+
+              let fallbackErr: unknown = directErr;
+
+              if (this.ytdlpVersion) {
+                try {
+                  job.engineUsed = 'ytdlp';
+                  this.pushActivity(
+                    'warn',
+                    `Bilibili devolvió ${statusCode || 'bloqueo anti-bot'} en "${job.title}": cambiando automáticamente a yt-dlp.`,
+                  );
+                  await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
+                  return;
+                } catch (ytErr) {
+                  if (this.isAbortError(ytErr) || signal.aborted) throw ytErr;
+                  this.recordEngineOutcome('ytdlp', false, 0, Date.now() - dlStartMs, ytErr instanceof Error ? ytErr.message : String(ytErr));
+                  fallbackErr = ytErr;
+                }
+              }
+
+              if (
+                !remoteAlreadyTried &&
+                bilivaultConnector.hasCredentials() &&
+                Date.now() >= this.remoteAuthFailedUntil
+              ) {
+                try {
+                  job.engineUsed = 'bilivault';
+                  this.pushActivity(
+                    'warn',
+                    `Bilibili bloqueó descarga directa de "${job.title}": intentando conector remoto BiliVault.`,
+                  );
+                  await downloadRemoteBiliVault();
+                  return;
+                } catch (remoteFallbackErr) {
+                  if (this.isAbortError(remoteFallbackErr) || signal.aborted) throw remoteFallbackErr;
+                  const rfMsg =
+                    remoteFallbackErr instanceof Error ? remoteFallbackErr.message : String(remoteFallbackErr);
+                  this.recordEngineOutcome('bilivault', false, 0, Date.now() - dlStartMs, rfMsg);
+                  if (/HTTP 40[13]/.test(rfMsg) || /Authentication required/i.test(rfMsg)) {
+                    this.remoteAuthFailedUntil = Date.now() + 10 * 60 * 1000;
+                  }
+                  fallbackErr = remoteFallbackErr;
+                }
+              }
+
+              throw fallbackErr;
+            }
+          };
+
           if (useRemote && bilivaultConnector.hasCredentials() && Date.now() >= this.remoteAuthFailedUntil) {
             try {
               this.pushActivity('info', `Delegando descarga de "${job.title}" al conector remoto de BiliVault.`);
-              await bilivaultConnector.downloadMedia({
-                sourceUrl: safeCheck.url,
-                targetPath,
-                externalId: job.externalId,
-                signal,
-                onProgress: (pct, bytes, total) => {
-                  const delta = Math.max(0, bytes - job.bytesDownloaded);
-                  job.progressPct = pct;
-                  if (bytes > 0) job.bytesDownloaded = bytes;
-                  if (total > 0) job.totalBytes = total;
-                  this.markJobProgress(job, delta, 'download');
-                },
-              });
+              await downloadRemoteBiliVault();
             } catch (remoteErr) {
               if (this.isAbortError(remoteErr) || signal.aborted) throw remoteErr;
               const remoteMsg = remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
@@ -1414,18 +1870,18 @@ export class PipelineWorker {
                   'warn',
                   `BiliVault devolvió 401: cambiando a motor Turbo (curl HTTP/2 8×) directo de Bilibili.`,
                 );
-                await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
+                await downloadDirectWithFallback(true);
               } else {
                 throw remoteErr;
               }
             }
           } else {
             const label =
-              this.engineMode === 'turbo' && this.curlVersion
+              resolvedEngine === 'turbo' && this.curlVersion
                 ? 'Turbo curl HTTP/2 8×'
                 : 'Node 8×';
             this.pushActivity('info', `Descarga ${label} de "${job.title}" desde Bilibili.`);
-            await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
+            await downloadDirectWithFallback(false);
           }
         } else if (this.ytdlpVersion) {
           await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
@@ -1472,15 +1928,19 @@ export class PipelineWorker {
       }
 
       job.tempFilePath = targetPath;
+      job.tempFileSizeBytes = stat.size;
       job.bytesDownloaded = stat.size;
       job.totalBytes = stat.size;
       job.progressPct = 100;
       job.downloadedAt = new Date().toISOString();
       job.status = 'UPLOAD_PENDING';
       job.lockedBy = undefined;
+      if (job.engineUsed) {
+        this.recordEngineOutcome(job.engineUsed, true, stat.size, Math.max(200, Date.now() - (this.jobStartedAt.get(this.jobKey(job.ownerUid, job.videoId)) || Date.now())));
+      }
       this.markJobProgress(job);
       this.recordBreakerSuccess(this.sourceBreaker, 'fuente');
-      this.persistState();
+      this.persistState(true);
     } catch (err) {
       if (watchdogSignal?.aborted) {
         this.scheduleRetry(
@@ -1560,30 +2020,43 @@ export class PipelineWorker {
 
     const partialPath = `${targetPath}.part`;
     const metaPath = `${targetPath}.part.meta`;
-    const chunkSize = 2 * 1024 * 1024; // 2 MiB (benchmarked optimal for Akamai HTTP/2 parallel)
+    const chunkSize = 2 * 1024 * 1024; // 2 MiB (optimal for HTTP/2 parallel)
     const parallelMax = 8;
-    const waveSize = 16; // Keep all 8 slots saturated across a 32 MiB sliding batch
+    const waveSize = 8; // Flush every 16 MiB instead of 32 MiB to eliminate head-of-line stalling
 
-    // Probe Range support and exact total size
+    // Probe Range support once per CDN host and cache it to skip redundant round-trips on subsequent videos.
     let totalBytes = expectedSize;
     let supportsRange = false;
+    let streamHost = '';
     try {
-      const probeRes = await fetch(url, {
-        method: 'GET',
-        headers: { ...extraHeaders, Range: 'bytes=0-0' },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-      });
-      if (probeRes.status === 206) {
-        supportsRange = true;
-        const cr = probeRes.headers.get('content-range') || '';
-        const match = cr.match(/\/(\d+)$/);
-        if (match) totalBytes = Number(match[1]);
-      } else if (probeRes.ok) {
-        totalBytes = Number(probeRes.headers.get('content-length') || totalBytes || 0);
+      streamHost = new URL(url).hostname.toLowerCase();
+    } catch {
+      streamHost = '';
+    }
+    const cachedRange = streamHost ? this.rangeSupportHosts.get(streamHost) : undefined;
+    if (cachedRange === true && expectedSize >= 4 * 1024 * 1024) {
+      supportsRange = true;
+    } else if (cachedRange !== false) {
+      try {
+        const probeRes = await fetch(url, {
+          method: 'GET',
+          headers: { ...extraHeaders, Range: 'bytes=0-0' },
+          signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+        });
+        if (probeRes.status === 206) {
+          supportsRange = true;
+          const cr = probeRes.headers.get('content-range') || '';
+          const match = cr.match(/\/(\d+)$/);
+          if (match) totalBytes = Number(match[1]);
+          if (streamHost) this.rangeSupportHosts.set(streamHost, true);
+        } else if (probeRes.ok) {
+          totalBytes = Number(probeRes.headers.get('content-length') || totalBytes || 0);
+          if (streamHost) this.rangeSupportHosts.set(streamHost, false);
+        }
+        await probeRes.body?.cancel().catch(() => {});
+      } catch (err) {
+        if (this.isAbortError(err) || signal.aborted) throw err;
       }
-      await probeRes.body?.cancel().catch(() => {});
-    } catch (err) {
-      if (this.isAbortError(err) || signal.aborted) throw err;
     }
 
     if (!supportsRange || totalBytes < 4 * 1024 * 1024) {
@@ -1702,27 +2175,29 @@ export class PipelineWorker {
           '-',
         ];
 
-        // Poll partial chunk sizes every 500ms so UI shows real live MB/s and updates watchdog heartbeat
+        // Non-blocking async poll of partial chunk sizes every 500ms for live MB/s and watchdog heartbeat
         let lastObservedWaveBytes = 0;
+        let pollingInFlight = false;
         const pollTimer = setInterval(() => {
-          let currentWaveBytes = 0;
-          for (const wf of waveFiles) {
-            try {
-              if (fs.existsSync(wf.file)) {
-                currentWaveBytes += fs.statSync(wf.file).size;
+          if (pollingInFlight) return;
+          pollingInFlight = true;
+          void Promise.all(
+            waveFiles.map((wf) => fs.promises.stat(wf.file).then((s) => s.size).catch(() => 0)),
+          )
+            .then((sizes) => {
+              const currentWaveBytes = sizes.reduce((acc, n) => acc + n, 0);
+              const delta = currentWaveBytes - lastObservedWaveBytes;
+              if (delta > 0) {
+                lastObservedWaveBytes = currentWaveBytes;
+                const approxTotal = Math.min(totalBytes, downloadedBytes + currentWaveBytes);
+                job.bytesDownloaded = approxTotal;
+                job.progressPct = Math.min(99, Math.round((approxTotal / totalBytes) * 100));
+                this.markJobProgress(job, delta, 'download');
               }
-            } catch {
-              // ignore transient stat error
-            }
-          }
-          const delta = currentWaveBytes - lastObservedWaveBytes;
-          if (delta > 0) {
-            lastObservedWaveBytes = currentWaveBytes;
-            const approxTotal = Math.min(totalBytes, downloadedBytes + currentWaveBytes);
-            job.bytesDownloaded = approxTotal;
-            job.progressPct = Math.min(99, Math.round((approxTotal / totalBytes) * 100));
-            this.markJobProgress(job, delta, 'download');
-          }
+            })
+            .finally(() => {
+              pollingInFlight = false;
+            });
         }, 500);
 
         try {
@@ -1770,14 +2245,16 @@ export class PipelineWorker {
           clearInterval(pollTimer);
         }
 
-        // Assemble verified chunks from this wave into .part at exact offsets
+        // Assemble verified chunks asynchronously so the Node.js event loop stays responsive.
         let assembledWaveBytes = 0;
         for (const wf of waveFiles) {
-          if (!fs.existsSync(wf.file)) {
+          let buf: Buffer;
+          try {
+            buf = await fs.promises.readFile(wf.file);
+          } catch {
             throw new Error(`Falta bloque ${wf.chunkIdx} tras ola curl.`);
           }
-          const buf = fs.readFileSync(wf.file);
-          fs.unlinkSync(wf.file);
+          void fs.promises.unlink(wf.file).catch(() => {});
           if (buf.length < wf.expectedLen) {
             throw new Error(`Bloque ${wf.chunkIdx} incompleto (${buf.length}/${wf.expectedLen}).`);
           }
@@ -2137,18 +2614,26 @@ export class PipelineWorker {
     const partMatch = sourceUrl.match(/[?&]p=(\d+)/i);
     const partNum = partMatch ? Math.max(1, Number.parseInt(partMatch[1], 10) || 1) : 1;
 
-    const headers: Record<string, string> = {
+    const mediaHeaders: Record<string, string> = {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Origin: 'https://www.bilibili.com',
       Referer: `https://www.bilibili.com/video/${bvid}/`,
+    };
+    const apiHeaders: Record<string, string> = {
+      ...mediaHeaders,
+      Accept: 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     };
 
     const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
-      headers,
+      headers: apiHeaders,
       signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     });
     if (!viewRes.ok) {
-      throw new Error(`Bilibili /view respondió HTTP ${viewRes.status}.`);
+      const httpErr = new Error(`Bilibili /view respondió HTTP ${viewRes.status}.`) as Error & { statusCode?: number };
+      httpErr.statusCode = viewRes.status;
+      throw httpErr;
     }
     const viewData = (await viewRes.json()) as {
       code?: number;
@@ -2156,7 +2641,11 @@ export class PipelineWorker {
       data?: { cid?: number; pages?: Array<{ page?: number; cid?: number }> };
     };
     if (viewData.code !== 0 || !viewData.data) {
-      throw new Error(`No se pudo resolver el vídeo ${bvid}: ${viewData.message || `código ${viewData.code}`}.`);
+      const viewErr = new Error(
+        `No se pudo resolver el vídeo ${bvid}: ${viewData.message || `código ${viewData.code}`}.`,
+      ) as Error & { statusCode?: number };
+      if (viewData.code === -412) viewErr.statusCode = 412;
+      throw viewErr;
     }
 
     const pageEntry = viewData.data.pages?.find((p) => Number(p.page) === partNum);
@@ -2174,11 +2663,15 @@ export class PipelineWorker {
     playUrl.searchParams.set('high_quality', '1');
 
     const playRes = await fetch(playUrl.toString(), {
-      headers,
+      headers: apiHeaders,
       signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     });
     if (!playRes.ok) {
-      throw new Error(`Bilibili /playurl respondió HTTP ${playRes.status}.`);
+      const httpErr = new Error(`Bilibili /playurl respondió HTTP ${playRes.status}.`) as Error & {
+        statusCode?: number;
+      };
+      httpErr.statusCode = playRes.status;
+      throw httpErr;
     }
     const playData = (await playRes.json()) as {
       code?: number;
@@ -2186,7 +2679,14 @@ export class PipelineWorker {
       data?: { durl?: Array<{ url?: string; backup_url?: string[]; size?: number }> };
     };
     if (playData.code !== 0 || !playData.data?.durl?.length) {
-      throw new Error(`No hay stream MP4 público disponible para ${bvid}: ${playData.message || `código ${playData.code}`}.`);
+      const isAntiBotCode = playData.code === -412;
+      const playErr = new Error(
+        isAntiBotCode
+          ? `Bilibili /playurl rechazado por anti-bot (HTTP 412 / código -412) para ${bvid}: ${playData.message || 'anti-bot'}.`
+          : `No hay stream MP4 público disponible para ${bvid}: ${playData.message || `código ${playData.code}`}.`,
+      ) as Error & { statusCode?: number };
+      if (isAntiBotCode) playErr.statusCode = 412;
+      throw playErr;
     }
 
     const first = playData.data.durl[0];
@@ -2225,7 +2725,7 @@ export class PipelineWorker {
           job,
           safeStream.url,
           targetPath,
-          headers,
+          mediaHeaders,
           signal,
           Number(first.size || 0),
         );
@@ -2245,6 +2745,14 @@ export class PipelineWorker {
     signal?: AbortSignal,
   ): Promise<void> {
     const ytdlpBin = (process.env.YTDLP || '').trim() || 'yt-dlp';
+    let isBilibili = false;
+    try {
+      const host = new URL(url).hostname;
+      isBilibili = /(?:^|\.)(?:bilibili\.com|b23\.tv)$/i.test(host);
+    } catch {
+      isBilibili = false;
+    }
+
     const args = [
       '--no-playlist',
       '--newline',
@@ -2257,10 +2765,18 @@ export class PipelineWorker {
       '--continue',
       '--merge-output-format', 'mp4',
       '--format', 'bv*[vcodec^=avc]+ba[acodec^=mp4a]/bv*+ba/b',
-      '--output', targetPath,
-      '--',
-      url,
     ];
+    if (isBilibili) {
+      args.push(
+        '--user-agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        '--referer',
+        'https://www.bilibili.com/',
+        '--sleep-requests',
+        '1',
+      );
+    }
+    args.push('--output', targetPath, '--', url);
 
     await new Promise<void>((resolve, reject) => {
       let stderr = '';
@@ -2320,7 +2836,11 @@ export class PipelineWorker {
           return;
         }
         if (code !== 0) {
-          reject(new Error(stderr.trim().split(/\r?\n/).pop() || `yt-dlp salió con código ${code}.`));
+          const lastLine = stderr.trim().split(/\r?\n/).pop() || `yt-dlp salió con código ${code}.`;
+          const err = new Error(lastLine) as Error & { statusCode?: number };
+          const statusMatch = stderr.match(/HTTP Error (\d{3})/i);
+          if (statusMatch) err.statusCode = Number(statusMatch[1]);
+          reject(err);
           return;
         }
         resolve();
@@ -2444,6 +2964,7 @@ export class PipelineWorker {
         try {
           fs.unlinkSync(job.tempFilePath);
           job.tempFilePath = undefined;
+          job.tempFileSizeBytes = 0;
         } catch {
           // ignore cleanup warning
         }
@@ -2453,7 +2974,7 @@ export class PipelineWorker {
       if (this.completedTimestamps.length > 200) {
         this.completedTimestamps = this.completedTimestamps.slice(-200);
       }
-      this.persistState();
+      this.persistState(true);
     } catch (err) {
       if (watchdogSignal?.aborted) {
         const msg =

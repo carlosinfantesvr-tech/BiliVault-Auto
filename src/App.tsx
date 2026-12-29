@@ -1,33 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
-  Activity,
   AlertTriangle,
   CheckCircle2,
-  Clock,
-  Download,
-  FolderSync,
-  LayoutDashboard,
-  ListVideo,
   Loader2,
   LogOut,
-  Menu,
   Pause,
   Play,
-  RefreshCw,
-  RotateCcw,
-  ScrollText,
-  Search,
-  Settings,
-  Sparkles,
-  Square,
+  SlidersHorizontal,
   X,
-  Zap,
 } from 'lucide-react';
 import {
   DEFAULT_ROOT_FOLDER,
   DOWNLOAD_ENGINE_OPTIONS,
-  SCHEDULE_INTERVAL_OPTIONS,
   STATUS_LABELS_ES,
   STATUS_TONES,
   buildDriveFolderPath,
@@ -40,13 +25,12 @@ import {
   type DownloadEngineMode,
   type DriveFolderMap,
   type PipelineLog,
-  type SchedulerState,
   type SourceType,
   type VaultProfile,
   type VideoRecord,
   type WorkerRuntimeSnapshot,
 } from './shared/catalog.ts';
-import { apiFetch } from './lib/api.ts';
+import { apiFetch, connectWorkerStream } from './lib/api.ts';
 import {
   clearCachedDriveToken,
   googleSignInWithDrive,
@@ -67,14 +51,8 @@ import {
   upsertCatalogSource,
 } from './lib/firestoreStore.ts';
 import { ConfirmModal } from './components/ConfirmModal.tsx';
-import { DriveView } from './components/DriveView.tsx';
-import { ExplorerView } from './components/ExplorerView.tsx';
-import { InventoryView } from './components/InventoryView.tsx';
-import { LogsView } from './components/LogsView.tsx';
 import { SignedOutLanding } from './components/SignedOutLanding.tsx';
-import { SystemView } from './components/SystemView.tsx';
-
-type NavTab = 'dashboard' | 'explorer' | 'inventory' | 'drive' | 'logs' | 'system';
+import { TechnicalDetailsView, type TechnicalTab } from './components/TechnicalDetailsView.tsx';
 
 interface HealthPayload {
   ready: boolean;
@@ -83,12 +61,60 @@ interface HealthPayload {
   ffmpeg: string | null;
   curl?: string | null;
   engineMode?: DownloadEngineMode;
+  activeEngineResolved?: string;
   maxConcurrency?: number;
+  adaptiveConcurrency?: number;
+  ramUsageMb?: number;
+  ramTotalMb?: number;
+  cpuCount?: number;
   geminiConfigured: boolean;
   remoteBiliVaultConfigured: boolean;
   driveOfflineConfigured?: boolean;
   diskUsedBytes: number;
   diskFreeBytes: number | null;
+}
+
+type StreamPayload = WorkerRuntimeSnapshot & {
+  automation?: AutomationSnapshot;
+};
+
+const ENGINE_DISPLAY_NAMES: Record<string, string> = {
+  auto: 'Automático',
+  turbo: 'Turbo HTTP/2',
+  node_parallel: 'Node 8×',
+  ytdlp: 'yt-dlp + FFmpeg',
+  bilivault: 'BiliVault',
+};
+
+function formatEta(seconds: number | null | undefined, pendingCount: number): string {
+  if (pendingCount <= 0) return 'Completado';
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+    return 'Calculando...';
+  }
+  if (seconds < 60) return `~${Math.max(1, Math.round(seconds))} s`;
+  const mins = Math.round(seconds / 60);
+  if (mins < 60) return `~${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `~${hrs} h ${remMins} min` : `~${hrs} h`;
+}
+
+function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return 'Sin actividad';
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return 'Sin actividad';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 15) return 'Hace unos segundos';
+  if (diffSec < 60) return `Hace ${diffSec} s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `Hace ${diffMin} min`;
+  const d = new Date(ts);
+  return d.toLocaleString('es-ES', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export default function App() {
@@ -98,8 +124,8 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<NavTab>('dashboard');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
+  const [techTab, setTechTab] = useState<TechnicalTab>('overview');
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -113,8 +139,9 @@ export default function App() {
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [workerSnap, setWorkerSnap] = useState<WorkerRuntimeSnapshot | null>(null);
   const [automation, setAutomation] = useState<AutomationSnapshot | null>(null);
-  const [isTogglingAutomation, setIsTogglingAutomation] = useState(false);
-  const [isRunningCycle, setIsRunningCycle] = useState(false);
+
+  const [isStartingAll, setIsStartingAll] = useState(false);
+  const [isPausing, setIsPausing] = useState(false);
   const [isCheckingSource, setIsCheckingSource] = useState(false);
   const [isClassifying, setIsClassifying] = useState(false);
   const [isAutoOrganizing, setIsAutoOrganizing] = useState(false);
@@ -145,7 +172,7 @@ export default function App() {
       setVideos(data.videos);
       setLogs(data.logs);
       setFolders(data.folders);
-      // Mirror active sources to the server queue so unattended cycles discover new videos automatically.
+
       const activeSources = data.sources
         .filter((s) => s.status !== 'paused' && /^https?:\/\//i.test(s.url))
         .map((s) => ({
@@ -187,13 +214,15 @@ export default function App() {
         setVideos([]);
         setLogs([]);
         setFolders([]);
+        setWorkerSnap(null);
+        setAutomation(null);
         setIsCheckingAuth(false);
       },
     );
     return unsubscribe;
   }, [refreshWorkspace]);
 
-  // Load server health once and every 30s
+  // Health probe once on mount + every 60s
   useEffect(() => {
     const loadHealth = async () => {
       try {
@@ -206,33 +235,28 @@ export default function App() {
       }
     };
     void loadHealth();
-    const id = setInterval(loadHealth, 30_000);
+    const id = setInterval(loadHealth, 60_000);
     return () => clearInterval(id);
   }, []);
 
-  // Poll server-side worker status and persist changed statuses back into Firestore
+  // Real-time authenticated SSE stream replacing heavy 2.5s polling
   useEffect(() => {
     if (!user) return;
     let active = true;
 
-    const pollWorker = async () => {
-      try {
-        const snap = await apiFetch<WorkerRuntimeSnapshot & { automation?: AutomationSnapshot }>(
-          '/api/worker/status',
-          { method: 'GET' },
-        );
-        if (!active) return;
-        setWorkerSnap(snap);
-        if (snap.automation) {
-          setAutomation(snap.automation);
-        }
+    const handleSnapshot = (snap: StreamPayload) => {
+      if (!active) return;
+      setWorkerSnap(snap);
+      if (snap.automation) {
+        setAutomation(snap.automation);
+      }
 
-        // Sync changed job statuses into persistent Firestore inventory (never redundant writes)
+      const syncJobs = async () => {
+        const updatedMap = new Map<string, WorkerRuntimeSnapshot['jobs'][number]>();
         for (const job of snap.jobs) {
           const sig = `${job.status}|${job.retryCount}|${job.driveFileId || ''}|${job.error || ''}`;
           if (lastSyncedJobStatusRef.current.get(job.videoId) === sig) continue;
           lastSyncedJobStatusRef.current.set(job.videoId, sig);
-
           try {
             await syncVideoRuntimeProgress(user.uid, job.videoId, {
               status: job.status,
@@ -246,43 +270,49 @@ export default function App() {
               ...(job.driveFolderPath ? { driveFolderPath: job.driveFolderPath } : {}),
               ...(job.status === 'VERIFIED' ? { verifiedAt: job.updatedAt } : {}),
             });
-            setVideos((prev) =>
-              prev.map((v) =>
-                v.id === job.videoId
-                  ? {
-                      ...v,
-                      status: job.status,
-                      retryCount: job.retryCount,
-                      retryPass: job.retryPass,
-                      lastError: job.error,
-                      errorPhase: job.errorPhase,
-                      actualSizeBytes: job.totalBytes || job.tempFileSizeBytes || v.actualSizeBytes,
-                      driveFileId: job.driveFileId || v.driveFileId,
-                      driveWebViewLink: job.driveWebViewLink || v.driveWebViewLink,
-                      driveFolderPath: job.driveFolderPath || v.driveFolderPath,
-                    }
-                  : v,
-              ),
-            );
+            updatedMap.set(job.videoId, job);
           } catch {
-            // Avoid interrupting worker poll if Firestore rejects a verified-locked update.
+            // Avoid interrupting stream if Firestore rejects a verified-locked update
           }
         }
-      } catch (err) {
-        if ((err as { status?: number }).status === 401) {
-          clearCachedDriveToken();
-          setDriveTokenReady(false);
+        if (updatedMap.size > 0 && active) {
+          setVideos((prev) =>
+            prev.map((v) => {
+              const job = updatedMap.get(v.id);
+              if (!job) return v;
+              return {
+                ...v,
+                status: job.status,
+                retryCount: job.retryCount,
+                retryPass: job.retryPass,
+                lastError: job.error,
+                errorPhase: job.errorPhase,
+                actualSizeBytes: job.totalBytes || job.tempFileSizeBytes || v.actualSizeBytes,
+                driveFileId: job.driveFileId || v.driveFileId,
+                driveWebViewLink: job.driveWebViewLink || v.driveWebViewLink,
+                driveFolderPath: job.driveFolderPath || v.driveFolderPath,
+              };
+            }),
+          );
         }
-      }
+      };
+
+      void syncJobs();
     };
 
-    void pollWorker();
-    const interval = setInterval(pollWorker, workerSnap?.status === 'running' ? 2500 : 8000);
+    const disconnect = connectWorkerStream<StreamPayload>('/api/worker/stream', {
+      onMessage: handleSnapshot,
+      onAuthError: () => {
+        clearCachedDriveToken();
+        setDriveTokenReady(false);
+      },
+    });
+
     return () => {
       active = false;
-      clearInterval(interval);
+      disconnect();
     };
-  }, [user, workerSnap?.status]);
+  }, [user]);
 
   const handleLogin = async () => {
     setIsLoggingIn(true);
@@ -308,7 +338,7 @@ export default function App() {
     try {
       const { driveAccessToken } = await googleSignInWithDrive();
       setDriveTokenReady(Boolean(driveAccessToken));
-      showNotice('success', 'Google Drive reconectado en memoria.');
+      showNotice('success', 'Google Drive reconectado correctamente.');
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'No se pudo reconectar Google Drive.');
     }
@@ -316,6 +346,118 @@ export default function App() {
 
   const handleLogout = async () => {
     await logoutGoogle();
+  };
+
+  const appendLocalLog = useCallback(
+    async (level: PipelineLog['level'], phase: PipelineLog['phase'], message: string, videoId?: string) => {
+      if (!user) return;
+      try {
+        const entry = await addLogEntry(user.uid, level, phase, message, videoId);
+        setLogs((prev) => [entry, ...prev].slice(0, 120));
+      } catch {
+        // non-blocking
+      }
+    },
+    [user],
+  );
+
+  // Unified one-click start: checks BiliVault + Drive, syncs pending queue without duplicates,
+  // picks optimal engine automatically, recovers errors, downloads & uploads in parallel.
+  const handleStartAllAutomation = async () => {
+    if (!user || isStartingAll) return;
+    setIsStartingAll(true);
+    try {
+      const rootFolderName = profile?.driveRootFolderName || DEFAULT_ROOT_FOLDER;
+      const items = videos
+        .filter((v) => v.status !== 'VERIFIED' && !v.isDuplicate)
+        .slice(0, 1000)
+        .map((v) => ({
+          videoId: v.id,
+          externalId: v.externalId,
+          title: v.normalizedTitle || v.originalTitle,
+          sourceUrl: v.sourceUrl,
+          category: v.category || 'Miscellaneous',
+          subcategory: v.subcategory || '',
+          filename: v.filename,
+          orderIndex: v.orderIndex,
+          rootFolderName,
+          rootFolderId: profile?.driveRootFolderId,
+          maxRetries: profile?.maxRetries || 5,
+        }));
+
+      const resp = await apiFetch<{
+        automation: AutomationSnapshot;
+        snapshot: WorkerRuntimeSnapshot;
+        enqueued: number;
+        driveConnected: boolean;
+      }>('/api/automation/start-all', {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      });
+
+      setAutomation(resp.automation);
+      setWorkerSnap(resp.snapshot);
+      await updateVaultProfile(user.uid, {
+        automationEnabled: true,
+        ...(resp.automation.nextRunAt ? { nextRunAt: resp.automation.nextRunAt } : {}),
+      });
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              automationEnabled: true,
+              nextRunAt: resp.automation.nextRunAt || prev.nextRunAt,
+            }
+          : prev,
+      );
+
+      if (!resp.driveConnected && !health?.driveOfflineConfigured) {
+        showNotice(
+          'info',
+          `Automatización iniciada (${resp.enqueued} nuevos en cola). Reconecta Google Drive para completar las subidas.`,
+        );
+      } else {
+        showNotice(
+          'success',
+          resp.enqueued > 0
+            ? `Automatización iniciada: ${resp.enqueued} vídeo(s) añadidos a la cola automática.`
+            : 'Automatización iniciada y revisando vídeos pendientes.',
+        );
+      }
+      await appendLocalLog(
+        'success',
+        'system',
+        `Automatización iniciada en modo automático (${resp.enqueued} vídeos nuevos sincronizados).`,
+      );
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'No se pudo iniciar la automatización.');
+    } finally {
+      setIsStartingAll(false);
+    }
+  };
+
+  const isWorkerPaused = workerSnap?.status === 'paused' || (!automation?.enabled && workerSnap?.status !== 'running');
+
+  const handlePauseOrResume = async () => {
+    if (!user || isPausing) return;
+    setIsPausing(true);
+    try {
+      if (isWorkerPaused) {
+        const snap = await apiFetch<WorkerRuntimeSnapshot>('/api/worker/resume', { method: 'POST' });
+        setWorkerSnap(snap);
+        await appendLocalLog('info', 'system', 'Procesamiento reanudado desde el último estado guardado.');
+        showNotice('success', 'Automatización reanudada.');
+      } else {
+        const snap = await apiFetch<WorkerRuntimeSnapshot>('/api/worker/pause', { method: 'POST' });
+        setWorkerSnap(snap);
+        await appendLocalLog('info', 'system', 'Procesamiento pausado de forma segura.');
+        showNotice('info', 'Automatización pausada. Los fragmentos descargados se conservan.');
+      }
+    } catch (err) {
+      showNotice('error', err instanceof Error ? err.message : 'No se pudo cambiar el estado del sistema.');
+    } finally {
+      setIsPausing(false);
+    }
   };
 
   const stats = useMemo(() => {
@@ -336,7 +478,11 @@ export default function App() {
       }
       if (['UPLOADED', 'VERIFIED'].includes(v.status)) uploaded += 1;
       if (v.status === 'VERIFIED') verified += 1;
-      if (['PENDING', 'DOWNLOADING', 'CLASSIFYING', 'CLASSIFIED', 'UPLOAD_PENDING', 'UPLOADING', 'RETRY_PENDING'].includes(v.status)) {
+      if (
+        ['PENDING', 'DOWNLOADING', 'CLASSIFYING', 'CLASSIFIED', 'UPLOAD_PENDING', 'UPLOADING', 'RETRY_PENDING', 'DOWNLOADED', 'UPLOADED'].includes(
+          v.status,
+        )
+      ) {
         pending += 1;
       }
       if (v.status === 'FAILED_FINAL') failed += 1;
@@ -356,19 +502,96 @@ export default function App() {
       .slice(0, 8);
   }, [videos]);
 
-  const appendLocalLog = useCallback(
-    async (level: PipelineLog['level'], phase: PipelineLog['phase'], message: string, videoId?: string) => {
-      if (!user) return;
-      try {
-        const entry = await addLogEntry(user.uid, level, phase, message, videoId);
-        setLogs((prev) => [entry, ...prev].slice(0, 120));
-      } catch {
-        // non-blocking
-      }
-    },
-    [user],
+  // Accurate unified metrics combining persistent Firestore catalog + live server snapshot
+  const detectedCount = Math.max(stats.total, workerSnap?.jobs.length ?? 0);
+  const completedCount = Math.max(stats.verified, workerSnap?.completedCount ?? 0);
+  const pendingCount = Math.max(
+    0,
+    workerSnap && workerSnap.jobs.length >= stats.total
+      ? (workerSnap.pendingCount ?? 0) + (workerSnap.waitingUploadCount ?? 0) + (workerSnap.retryingCount ?? 0) + (workerSnap.verifyingCount ?? 0) + (workerSnap.activeDownloads ?? 0) + (workerSnap.activeUploads ?? 0)
+      : stats.pending,
   );
+  const downloadingNow = workerSnap?.activeDownloads ?? 0;
+  const uploadingNow = workerSnap?.activeUploads ?? 0;
+  const totalSpeedBps = workerSnap?.bytesPerSecond ?? 0;
+  const failedCount = Math.max(stats.failed, workerSnap?.failedCount ?? 0);
+  const overallPct = detectedCount > 0 ? Math.min(100, Math.round((completedCount / detectedCount) * 100)) : 0;
 
+  // Determine overall plain-Spanish state
+  const overallStatus = useMemo(() => {
+    if (workerSnap?.recoveryState === 'circuit_open' || failedCount > 0 && downloadingNow === 0 && uploadingNow === 0 && workerSnap?.status !== 'running') {
+      return {
+        label: 'Necesita atención',
+        tone: 'text-[#EF4444]',
+        icon: AlertTriangle,
+      };
+    }
+    if (
+      workerSnap?.recoveryState === 'recovering' ||
+      (workerSnap?.activeStuckCount ?? 0) > 0 ||
+      ((workerSnap?.retryingCount ?? 0) > 0 && downloadingNow === 0 && uploadingNow === 0)
+    ) {
+      return {
+        label: 'Recuperándose',
+        tone: 'text-[#F59E0B]',
+        icon: AlertTriangle,
+      };
+    }
+    if (workerSnap?.status === 'running' || downloadingNow > 0 || uploadingNow > 0) {
+      return {
+        label: 'Funcionando',
+        tone: 'text-[#22C55E]',
+        icon: CheckCircle2,
+      };
+    }
+    if (automation?.enabled) {
+      return {
+        label: 'Funcionando',
+        tone: 'text-[#38BDF8]',
+        icon: CheckCircle2,
+      };
+    }
+    return {
+      label: 'Pausado',
+      tone: 'text-[#94A3B8]',
+      icon: Pause,
+    };
+  }, [workerSnap, failedCount, downloadingNow, uploadingNow, automation?.enabled]);
+
+  // Jobs shown under "¿Qué está haciendo ahora?"
+  const activeDisplayJobs = useMemo(() => {
+    const jobs = workerSnap?.jobs || [];
+    if (jobs.length === 0) return [];
+    const activeOnes = jobs.filter(
+      (j) =>
+        j.isStuck ||
+        j.status === 'DOWNLOADING' ||
+        j.status === 'UPLOADING' ||
+        j.status === 'UPLOADED' ||
+        j.status === 'RETRY_PENDING' ||
+        j.status === 'UPLOAD_PENDING' ||
+        j.status === 'DOWNLOADED',
+    );
+    if (activeOnes.length > 0) {
+      return activeOnes.slice(0, 6);
+    }
+    return jobs
+      .filter((j) => j.status === 'VERIFIED' || j.status === 'FAILED_FINAL')
+      .slice(0, 4);
+  }, [workerSnap]);
+
+  const lastActivityIso = useMemo(() => {
+    const candidates: string[] = [];
+    if (workerSnap?.jobs[0]?.updatedAt) candidates.push(workerSnap.jobs[0].updatedAt);
+    if (automation?.recentActivity[0]?.ts) candidates.push(automation.recentActivity[0].ts);
+    if (automation?.lastRunAt) candidates.push(automation.lastRunAt);
+    if (profile?.lastRunAt) candidates.push(profile.lastRunAt);
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
+    return candidates[0];
+  }, [workerSnap, automation, profile]);
+
+  // Handlers passed to TechnicalDetailsView
   const handleSaveDiscovered = async (
     sourceName: string,
     sourceType: SourceType,
@@ -393,7 +616,7 @@ export default function App() {
     );
     showNotice('success', `Se añadieron ${added} vídeos nuevos al inventario (${duplicatesMarked} duplicados omitidos).`);
     await refreshWorkspace(user.uid);
-    setTab('inventory');
+    setTechTab('inventory');
   };
 
   const handleClassifyBatch = async (targets: VideoRecord[]) => {
@@ -474,7 +697,8 @@ export default function App() {
       const needAi: VideoRecord[] = [];
 
       for (const v of videos) {
-        const isWeak = !v.category || v.category === 'Needs Review' || v.category === 'Miscellaneous' || (v.confidence || 0) < 0.6;
+        const isWeak =
+          !v.category || v.category === 'Needs Review' || v.category === 'Miscellaneous' || (v.confidence || 0) < 0.6;
         if (!isWeak) continue;
 
         const quick = quickOrganizeVideoMetadata(v.originalTitle, v.description || '', v.category);
@@ -585,44 +809,14 @@ export default function App() {
         },
       );
       setWorkerSnap(resp.snapshot);
-      await appendLocalLog('info', 'download', `Encolados ${resp.enqueued} vídeo(s) (${resp.skipped} omitidos por estar activos o verificados).`);
+      await appendLocalLog(
+        'info',
+        'download',
+        `Encolados ${resp.enqueued} vídeo(s) (${resp.skipped} omitidos por estar activos o verificados).`,
+      );
       showNotice('info', `Cola iniciada: ${resp.enqueued} vídeo(s) en procesamiento.`);
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'No se pudo iniciar la cola.');
-    }
-  };
-
-  const handleStartProcessing = async () => {
-    const batchSize = profile?.batchSize || 20;
-    const ready = videos
-      .filter((v) => v.status !== 'VERIFIED' && !v.isDuplicate)
-      .slice(0, batchSize);
-    if (ready.length === 0) {
-      showNotice('info', 'No hay vídeos pendientes para procesar. Explora o importa un catálogo primero.');
-      return;
-    }
-    await handleEnqueueVideos(ready);
-  };
-
-  const handlePause = async () => {
-    try {
-      const snap = await apiFetch<WorkerRuntimeSnapshot>('/api/worker/pause', { method: 'POST' });
-      setWorkerSnap(snap);
-      await appendLocalLog('info', 'system', 'Procesamiento pausado: no se lanzarán nuevas tareas.');
-      showNotice('info', 'Procesamiento pausado.');
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Error pausando.');
-    }
-  };
-
-  const handleResume = async () => {
-    try {
-      const snap = await apiFetch<WorkerRuntimeSnapshot>('/api/worker/resume', { method: 'POST' });
-      setWorkerSnap(snap);
-      await appendLocalLog('info', 'system', 'Procesamiento reanudado desde el último estado persistente.');
-      showNotice('info', 'Procesamiento reanudado.');
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Error reanudando.');
     }
   };
 
@@ -631,7 +825,8 @@ export default function App() {
     setConfirmState({
       open: true,
       title: '¿Detener tareas pendientes?',
-      description: 'Se vaciarán las tareas en espera del worker actual sin eliminar los registros guardados en el inventario.',
+      description:
+        'Se vaciarán las tareas en espera del worker actual sin eliminar los registros guardados en el inventario.',
       confirmLabel: 'Detener pendientes',
       destructive: true,
       action: async () => {
@@ -659,52 +854,6 @@ export default function App() {
     }
   };
 
-  const handleToggleAutomation = async () => {
-    if (!user) return;
-    const nextEnabled = !(automation?.enabled ?? profile?.automationEnabled ?? false);
-    setIsTogglingAutomation(true);
-    try {
-      const snap = await apiFetch<AutomationSnapshot>('/api/automation/toggle', {
-        method: 'POST',
-        body: JSON.stringify({
-          enabled: nextEnabled,
-          intervalMinutes: automation?.intervalMinutes ?? profile?.scheduleIntervalMinutes ?? 60,
-        }),
-      });
-      setAutomation(snap);
-      await updateVaultProfile(user.uid, {
-        automationEnabled: snap.enabled,
-        scheduleIntervalMinutes: snap.intervalMinutes,
-        ...(snap.nextRunAt ? { nextRunAt: snap.nextRunAt } : {}),
-      });
-      setProfile((prev) =>
-        prev
-          ? {
-              ...prev,
-              automationEnabled: snap.enabled,
-              scheduleIntervalMinutes: snap.intervalMinutes,
-              nextRunAt: snap.nextRunAt || undefined,
-            }
-          : prev,
-      );
-      await appendLocalLog(
-        snap.enabled ? 'success' : 'warn',
-        'system',
-        snap.enabled
-          ? `Automatización activada (cada ${snap.intervalMinutes} min).`
-          : 'Automatización pausada.',
-      );
-      showNotice(
-        snap.enabled ? 'success' : 'info',
-        snap.enabled ? 'Automatización activada.' : 'Automatización pausada.',
-      );
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'No se pudo cambiar el estado de la automatización.');
-    } finally {
-      setIsTogglingAutomation(false);
-    }
-  };
-
   const handleChangeSchedule = async (intervalMinutes: number) => {
     if (!user) return;
     try {
@@ -729,45 +878,6 @@ export default function App() {
       showNotice('success', 'Frecuencia de ejecución actualizada.');
     } catch (err) {
       showNotice('error', err instanceof Error ? err.message : 'No se pudo actualizar la frecuencia.');
-    }
-  };
-
-  const handleRunAutomationNow = async () => {
-    if (!user) return;
-    setIsRunningCycle(true);
-    try {
-      const snap = await apiFetch<AutomationSnapshot>('/api/automation/run-now', {
-        method: 'POST',
-      });
-      setAutomation(snap);
-      if (snap.lastRunAt) {
-        await updateVaultProfile(user.uid, {
-          lastRunAt: snap.lastRunAt,
-          ...(snap.nextRunAt ? { nextRunAt: snap.nextRunAt } : {}),
-        });
-        setProfile((prev) =>
-          prev
-            ? {
-                ...prev,
-                lastRunAt: snap.lastRunAt || undefined,
-                nextRunAt: snap.nextRunAt || undefined,
-              }
-            : prev,
-        );
-      }
-      await appendLocalLog(
-        snap.sourceHealth?.ok ? 'success' : 'warn',
-        'system',
-        snap.lastRunSummary || 'Ciclo manual de automatización ejecutado.',
-      );
-      showNotice(
-        snap.sourceHealth?.ok ? 'success' : 'info',
-        snap.lastRunSummary || 'Ejecución manual completada.',
-      );
-    } catch (err) {
-      showNotice('error', err instanceof Error ? err.message : 'Error ejecutando ciclo manual.');
-    } finally {
-      setIsRunningCycle(false);
     }
   };
 
@@ -836,7 +946,8 @@ export default function App() {
       await saveFolderMapping(user.uid, {
         category: pair.category,
         subcategory: pair.subcategory,
-        folderPath: info.folderPath || buildDriveFolderPath(profile.driveRootFolderName, pair.category, pair.subcategory),
+        folderPath:
+          info.folderPath || buildDriveFolderPath(profile.driveRootFolderName, pair.category, pair.subcategory),
         driveFolderId: info.targetFolderId,
         parentFolderId: info.rootFolderId,
       });
@@ -852,7 +963,20 @@ export default function App() {
     if (format === 'json') {
       blob = new Blob([JSON.stringify({ stats, videos, logs }, null, 2)], { type: 'application/json' });
     } else {
-      const header = ['orderIndex', 'externalId', 'title', 'category', 'subcategory', 'status', 'confidence', 'retryCount', 'retryPass', 'driveFileId', 'driveWebViewLink', 'lastError'];
+      const header = [
+        'orderIndex',
+        'externalId',
+        'title',
+        'category',
+        'subcategory',
+        'status',
+        'confidence',
+        'retryCount',
+        'retryPass',
+        'driveFileId',
+        'driveWebViewLink',
+        'lastError',
+      ];
       const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const rows = videos.map((v) =>
         [
@@ -894,892 +1018,393 @@ export default function App() {
     return <SignedOutLanding onSignIn={handleLogin} isSigningIn={isLoggingIn} notice={authNotice} />;
   }
 
-  const navItems: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
-    { id: 'dashboard', label: 'Panel', icon: LayoutDashboard },
-    { id: 'explorer', label: 'Explorador', icon: Search },
-    { id: 'inventory', label: 'Inventario', icon: ListVideo },
-    { id: 'drive', label: 'Google Drive', icon: FolderSync },
-    { id: 'logs', label: 'Errores y logs', icon: ScrollText },
-    { id: 'system', label: 'Pruebas y Render', icon: Settings },
-  ];
-
-  const completionPct = stats.total > 0 ? Math.round((stats.verified / stats.total) * 100) : 0;
-
-  const formatDateTime = (iso?: string | null) => {
-    if (!iso) return 'Sin programar';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '—';
-    return d.toLocaleString('es-ES', {
-      day: '2-digit',
-      month: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  };
-
-  const schedulerState: SchedulerState = isRunningCycle
-    ? 'processing'
-    : automation?.state || (profile?.automationEnabled ? 'active' : 'paused');
-
-  const schedulerLabel: Record<SchedulerState, string> = {
-    active: 'Activo',
-    paused: 'Pausado',
-    processing: 'Procesando',
-    error: 'Error',
-  };
-
-  const schedulerTone: Record<SchedulerState, string> = {
-    active: 'text-[#22C55E]',
-    paused: 'text-[#94A3B8]',
-    processing: 'text-[#60A5FA]',
-    error: 'text-[#EF4444]',
-  };
-
-  const isAutomationOn = automation?.enabled ?? Boolean(profile?.automationEnabled);
-  const currentInterval = automation?.intervalMinutes ?? profile?.scheduleIntervalMinutes ?? 60;
-  const lastRunText = formatDateTime(automation?.lastRunAt || profile?.lastRunAt);
-  const nextRunText = isAutomationOn ? formatDateTime(automation?.nextRunAt || profile?.nextRunAt) : 'En pausa';
-  const sourceHealth = automation?.sourceHealth;
+  const StatusIcon = overallStatus.icon;
+  const activeEngineLabel =
+    ENGINE_DISPLAY_NAMES[workerSnap?.activeEngineResolved || health?.activeEngineResolved || 'turbo'] || 'Automático';
+  const showReconnectButton = !driveTokenReady && !health?.driveOfflineConfigured;
 
   return (
-    <div className="flex min-h-screen bg-[#0B0F17] text-[#E6ECF5]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden w-60 shrink-0 flex-col border-r border-[#1F2A3D] bg-[#0E1420] lg:flex">
-        <div className="border-b border-[#1F2A3D] px-5 py-5">
-          <span className="font-display text-base font-semibold tracking-tight text-white">
-            BILLY VAULT AUTO
-          </span>
-        </div>
+    <div className="flex min-h-screen flex-col bg-[#0B0F17] text-[#E6ECF5]">
+      {/* Clean 3-zone single-line top bar */}
+      <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-[#1F2A3D] bg-[#0B0F17]/95 px-4 backdrop-blur-xs sm:px-6 lg:px-8">
+        <button
+          type="button"
+          onClick={() => setShowTechnicalDetails(false)}
+          className="font-display text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+        >
+          Billy Vault Auto
+        </button>
 
-        <nav className="flex-1 space-y-1 p-3">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap ${
-                  active ? 'bg-[#172338] text-white' : 'text-[#94A3B8] hover:bg-[#131C2D] hover:text-white'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="border-t border-[#1F2A3D] p-4 space-y-3">
-          <div className="min-w-0">
-            <div className="truncate text-xs font-medium text-[#E2E8F0]">
-              {user.displayName || 'Cuenta Google'}
-            </div>
-            <div className="truncate text-[11px] text-[#64748B]">
-              {driveTokenReady ? 'Drive autorizado en sesión' : 'Reconectar Drive'}
-            </div>
-          </div>
+        <nav className="hidden items-center gap-6 sm:flex">
           <button
             type="button"
-            onClick={handleLogout}
-            className="flex w-full items-center gap-2 rounded-lg border border-[#243248] px-3 py-2 text-xs font-medium text-[#CBD5E1] hover:bg-[#172338]"
+            onClick={() => setShowTechnicalDetails(false)}
+            className={`text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              !showTechnicalDetails ? 'text-white' : 'text-[#94A3B8] hover:text-white'
+            }`}
           >
-            <LogOut className="h-3.5 w-3.5" />
-            Cerrar sesión
+            Inicio
           </button>
-        </div>
-      </aside>
+          <button
+            type="button"
+            onClick={() => {
+              setTechTab('explorer');
+              setShowTechnicalDetails(true);
+            }}
+            className={`text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              showTechnicalDetails && techTab === 'explorer' ? 'text-white' : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            Catálogo
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTechTab('overview');
+              setShowTechnicalDetails(true);
+            }}
+            className={`text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              showTechnicalDetails && techTab !== 'explorer' ? 'text-white' : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            Detalles técnicos
+          </button>
+        </nav>
 
-      {/* Mobile Drawer */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
-          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileNavOpen(false)} />
-          <aside className="relative z-50 flex w-64 flex-col border-r border-[#1F2A3D] bg-[#0E1420]">
-            <div className="flex items-center justify-between border-b border-[#1F2A3D] px-5 py-4">
-              <span className="font-display text-sm font-semibold text-white">BILLY VAULT AUTO</span>
-              <button type="button" onClick={() => setMobileNavOpen(false)} className="text-[#94A3B8]">
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            <nav className="flex-1 space-y-1 p-3">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setTab(item.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${
-                      tab === item.id ? 'bg-[#172338] text-white' : 'text-[#94A3B8]'
-                    }`}
-                  >
-                    <Icon className="h-4 w-4" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </aside>
-        </div>
-      )}
-
-      {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-[#1F2A3D] bg-[#0B0F17]/95 px-4 backdrop-blur-xs sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-3 shrink-0">
+          {showReconnectButton ? (
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Abrir navegación"
-              className="rounded-md p-1.5 text-[#94A3B8] hover:bg-[#172338] lg:hidden"
+              onClick={handleReconnectDrive}
+              className="whitespace-nowrap rounded-lg border border-[#78350F] bg-[#451A03]/40 px-3 py-1.5 text-xs font-medium text-[#FCD34D] hover:bg-[#78350F]/40"
             >
-              <Menu className="h-5 w-5" />
+              Reconectar Drive
             </button>
-            <span className="truncate text-sm text-[#94A3B8]">
-              Biblioteca / <span className="font-medium text-white">{profile?.driveRootFolderName || DEFAULT_ROOT_FOLDER}</span>
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {!driveTokenReady && (
-              <button
-                type="button"
-                onClick={handleReconnectDrive}
-                className="whitespace-nowrap rounded-lg border border-[#78350F] bg-[#451A03]/40 px-3 py-1.5 text-xs font-medium text-[#FCD34D] hover:bg-[#78350F]/40"
-              >
-                Reconectar Drive
-              </button>
-            )}
+          ) : (
             <button
               type="button"
-              onClick={() => setTab('explorer')}
-              className="whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#1D4ED8]"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#243248] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:bg-[#172338]"
             >
-              Explorar catálogo
+              <LogOut className="h-3.5 w-3.5" />
+              Cerrar sesión
+            </button>
+          )}
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-[1100px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-10">
+        {banner && (
+          <div
+            className={`mb-6 flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-sm ${
+              banner.tone === 'error'
+                ? 'border-[#7F1D1D] bg-[#450A0A]/30 text-[#FCA5A5]'
+                : banner.tone === 'success'
+                  ? 'border-[#14532D] bg-[#052E16]/30 text-[#86EFAC]'
+                  : 'border-[#1E3A8A] bg-[#172554]/30 text-[#93C5FD]'
+            }`}
+          >
+            <span>{banner.text}</span>
+            <button type="button" onClick={() => setBanner(null)} className="text-current opacity-80 hover:opacity-100">
+              <X className="h-4 w-4" />
             </button>
           </div>
-        </header>
+        )}
 
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-          {banner && (
-            <div
-              className={`mb-6 flex items-center justify-between gap-4 rounded-xl border px-4 py-3 text-sm ${
-                banner.tone === 'error'
-                  ? 'border-[#7F1D1D] bg-[#450A0A]/30 text-[#FCA5A5]'
-                  : banner.tone === 'success'
-                    ? 'border-[#14532D] bg-[#052E16]/30 text-[#86EFAC]'
-                    : 'border-[#1E3A8A] bg-[#172554]/30 text-[#93C5FD]'
-              }`}
-            >
-              <span>{banner.text}</span>
-              <button type="button" onClick={() => setBanner(null)} className="text-current opacity-80 hover:opacity-100">
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
+        {workspaceError && (
+          <div className="mb-6 flex items-start gap-3 rounded-xl border border-[#7F1D1D] bg-[#450A0A]/30 p-4 text-sm text-[#FCA5A5]">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{workspaceError}</span>
+          </div>
+        )}
 
-          {workspaceError && (
-            <div className="mb-6 flex items-start gap-3 rounded-xl border border-[#7F1D1D] bg-[#450A0A]/30 p-4 text-sm text-[#FCA5A5]">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{workspaceError}</span>
-            </div>
-          )}
-
-          {loadingWorkspace && !profile ? (
-            <div className="flex items-center justify-center py-24 text-sm text-[#94A3B8]">
-              <Loader2 className="mr-2 h-5 w-5 animate-spin text-[#3B82F6]" />
-              Cargando inventario persistente...
-            </div>
-          ) : tab === 'dashboard' && profile ? (
-            <div className="space-y-6">
-              {/* Top Title + Global Actions */}
-              <div className="flex flex-col gap-4 border-b border-[#1F2A3D] pb-5 lg:flex-row lg:items-end lg:justify-between">
-                <div>
+        {loadingWorkspace && !profile ? (
+          <div className="flex items-center justify-center py-24 text-sm text-[#94A3B8]">
+            <Loader2 className="mr-2 h-5 w-5 animate-spin text-[#3B82F6]" />
+            Cargando tu biblioteca...
+          </div>
+        ) : !showTechnicalDetails && profile ? (
+          <div className="space-y-8">
+            {/* Simple primary control hero */}
+            <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-6 sm:p-8 space-y-6">
+              <div className="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1.5">
+                  <div className={`inline-flex items-center gap-2 text-sm font-medium ${overallStatus.tone}`}>
+                    <StatusIcon className="h-4 w-4 shrink-0" />
+                    <span>{overallStatus.label}</span>
+                  </div>
                   <h1 className="font-display text-2xl font-semibold tracking-tight text-white">
-                    Billy Vault Auto
+                    {profile.driveRootFolderName || DEFAULT_ROOT_FOLDER}
                   </h1>
-                  <p className="mt-1.5 text-sm text-[#94A3B8]">
-                    Estado del automatizador:{' '}
-                    <span className={`font-semibold ${schedulerTone[schedulerState]}`}>
-                      {schedulerLabel[schedulerState]}
-                    </span>
+                  <p className="text-xs text-[#94A3B8] tabular-nums">
+                    {completedCount} de {detectedCount} vídeos completados
                     {' · '}
-                    Cola: <span className="font-mono tabular-nums text-[#E2E8F0]">{workerSnap?.queuedCount || 0}</span>
-                    {' · '}
-                    Velocidad: <span className="font-mono tabular-nums text-[#E2E8F0]">{formatBytes(workerSnap?.bytesPerSecond || 0)}/s</span>
+                    Motor: {activeEngineLabel}
+                    {showReconnectButton ? ' · Drive pendiente de reconectar' : ''}
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={handleToggleAutomation}
-                    disabled={isTogglingAutomation}
-                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-medium transition-colors ${
-                      isAutomationOn
-                        ? 'border border-[#78350F] bg-[#451A03]/40 text-[#FCD34D] hover:bg-[#78350F]/40'
-                        : 'bg-[#16A34A] text-white hover:bg-[#15803D]'
-                    }`}
+                    onClick={handleStartAllAutomation}
+                    disabled={isStartingAll}
+                    className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60"
                   >
-                    {isTogglingAutomation ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : isAutomationOn ? (
-                      <Pause className="h-3.5 w-3.5" />
+                    {isStartingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                    Iniciar automatización
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handlePauseOrResume}
+                    disabled={isPausing}
+                    className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-[#2B3B54] bg-[#151D2C] px-4 py-2.5 text-sm font-medium text-[#E2E8F0] transition-colors hover:bg-[#1E293B] disabled:opacity-60"
+                  >
+                    {isPausing ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : isWorkerPaused ? (
+                      <Play className="h-4 w-4" />
                     ) : (
-                      <Play className="h-3.5 w-3.5" />
+                      <Pause className="h-4 w-4" />
                     )}
-                    {isAutomationOn ? 'Pausar automatización' : 'Activar automatización'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRunAutomationNow}
-                    disabled={isRunningCycle}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-60"
-                  >
-                    {isRunningCycle ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    )}
-                    Ejecutar ahora
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleRetryErrors}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-2 text-xs font-medium text-[#FBBF24] hover:bg-[#1E293B]"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Reintentar errores
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTab('drive')}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-2 text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B]"
-                  >
-                    <FolderSync className="h-3.5 w-3.5" />
-                    Sincronizar Drive
+                    {isWorkerPaused ? 'Reanudar' : 'Pausar'}
                   </button>
                 </div>
               </div>
 
-              {/* KPI Grid */}
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-                {[
-                  { label: 'Vídeos detectados', value: stats.total, tone: 'text-white' },
-                  { label: 'Descargados', value: stats.downloaded, tone: 'text-[#38BDF8]' },
-                  { label: 'Subidos a Drive', value: stats.uploaded, tone: 'text-[#22C55E]' },
-                  { label: 'Pendientes', value: stats.pending, tone: 'text-[#FBBF24]' },
-                  { label: 'Errores', value: stats.failed, tone: 'text-[#EF4444]' },
-                ].map((kpi) => (
-                  <div key={kpi.label} className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-5">
-                    <div className="text-xs text-[#94A3B8]">{kpi.label}</div>
-                    <div className={`mt-2 font-mono text-2xl font-semibold tabular-nums ${kpi.tone}`}>
-                      {kpi.value}
-                    </div>
-                  </div>
-                ))}
+              {/* Overall progress bar */}
+              <div className="space-y-2 border-t border-[#1A2436] pt-5">
+                <div className="flex items-center justify-between text-xs tabular-nums">
+                  <span className="text-[#94A3B8]">
+                    Progreso total: <span className="font-mono font-medium text-white">{overallPct}%</span>
+                  </span>
+                  <span className="font-mono text-[#94A3B8]">
+                    {formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount)}
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
+                  <div
+                    className="h-full bg-[#22C55E] transition-all duration-500"
+                    style={{ width: `${overallPct}%` }}
+                  />
+                </div>
               </div>
 
-              {/* Speed Engine & One-Click Library Organizer */}
-              <section className="flex flex-col gap-4 rounded-xl border border-[#1F2A3D] bg-[#111827] p-5 lg:flex-row lg:items-center lg:justify-between">
-                <div className="flex flex-wrap items-center gap-4">
-                  <div className="flex items-center gap-2">
-                    <Zap className="h-4 w-4 text-[#38BDF8]" />
-                    <span className="text-xs font-semibold text-white">Motor y velocidad</span>
-                  </div>
-                  <select
-                    aria-label="Seleccionar motor de descarga"
-                    value={workerSnap?.engineMode || health?.engineMode || 'turbo'}
-                    onChange={(e) => void handleChangeEngine({ engineMode: e.target.value as DownloadEngineMode })}
-                    className="rounded-lg border border-[#2B3B54] bg-[#0E1420] px-3 py-1.5 text-xs text-[#E2E8F0] focus:border-[#3B82F6] focus:outline-none"
-                  >
-                    {DOWNLOAD_ENGINE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                  <label className="flex items-center gap-2 text-xs text-[#94A3B8]">
-                    <span>Paralelos</span>
-                    <select
-                      aria-label="Vídeos simultáneos"
-                      value={workerSnap?.maxConcurrency || profile.maxConcurrency || 1}
-                      onChange={(e) => void handleChangeEngine({ maxConcurrency: Number(e.target.value) })}
-                      className="rounded-lg border border-[#2B3B54] bg-[#0E1420] px-2.5 py-1.5 font-mono text-xs tabular-nums text-[#E2E8F0] focus:border-[#3B82F6] focus:outline-none"
-                    >
-                      {[1, 2, 3, 4, 5, 6].map((n) => (
-                        <option key={n} value={n}>
-                          {n === 1 ? '1× (Máx. vel.)' : `${n}× vídeos`}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="text-xs text-[#94A3B8] tabular-nums">
-                    Descargas: <span className="font-mono text-[#38BDF8]">{workerSnap?.activeDownloads || 0}</span>
-                    {' '}
-                    (<span className="font-mono text-[#38BDF8]">{formatBytes(workerSnap?.downloadBytesPerSecond ?? workerSnap?.bytesPerSecond ?? 0)}/s</span>)
-                    {' · '}
-                    Subidas: <span className="font-mono text-[#22C55E]">{workerSnap?.activeUploads || 0}</span>
-                    {' '}
-                    (<span className="font-mono text-[#22C55E]">{formatBytes(workerSnap?.uploadBytesPerSecond || 0)}/s</span>)
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <span className="text-xs text-[#64748B]">
+                  Puedes cerrar la web: el servidor mantiene el estado guardado cuando está activo en Render.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTechTab('overview');
+                    setShowTechnicalDetails(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#94A3B8] hover:text-white transition-colors"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  Detalles técnicos
+                </button>
+              </div>
+            </section>
+
+            {/* Clean single-elevation 8-stat grid */}
+            <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              {[
+                { label: 'Detectados', value: String(detectedCount), tone: 'text-white' },
+                { label: 'Completados', value: String(completedCount), tone: 'text-[#22C55E]' },
+                { label: 'Pendientes', value: String(pendingCount), tone: 'text-[#FBBF24]' },
+                { label: 'Descargando ahora', value: String(downloadingNow), tone: 'text-[#38BDF8]' },
+                { label: 'Subiendo ahora', value: String(uploadingNow), tone: 'text-[#60A5FA]' },
+                { label: 'Velocidad real', value: `${formatBytes(totalSpeedBps)}/s`, tone: 'text-white' },
+                {
+                  label: 'Tiempo estimado',
+                  value: formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount),
+                  tone: 'text-[#CBD5E1]',
+                },
+                { label: 'Última actividad', value: formatRelativeTime(lastActivityIso), tone: 'text-[#CBD5E1]' },
+              ].map((stat) => (
+                <div key={stat.label} className="rounded-xl border border-[#1F2A3D] bg-[#111827] px-5 py-4">
+                  <div className="text-xs text-[#94A3B8]">{stat.label}</div>
+                  <div className={`mt-1.5 font-mono text-lg font-semibold tabular-nums truncate ${stat.tone}`}>
+                    {stat.value}
                   </div>
                 </div>
+              ))}
+            </section>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={isAutoOrganizing || videos.length === 0}
-                    onClick={handleAutoOrganizeAll}
-                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[#4C1D95] bg-[#2E1065]/40 px-3.5 py-2 text-xs font-medium text-[#DDD6FE] transition-colors hover:bg-[#4C1D95]/50 disabled:opacity-50"
-                  >
-                    {isAutoOrganizing ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5 text-[#C4B5FD]" />
-                    )}
-                    {organizeProgress || 'Organizar biblioteca (IA)'}
-                  </button>
+            {/* "¿Qué está haciendo ahora?" */}
+            <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] overflow-hidden">
+              <div className="border-b border-[#1F2A3D] px-6 py-4 space-y-1">
+                <h2 className="font-display text-sm font-semibold text-white">¿Qué está haciendo ahora?</h2>
+                <p className="text-xs text-[#94A3B8]">
+                  {workerSnap?.statusHeadline ||
+                    (pendingCount > 0
+                      ? `Hay ${pendingCount} vídeo(s) pendientes. Pulsa «Iniciar automatización» para continuar.`
+                      : detectedCount > 0
+                        ? 'Todos los vídeos detectados están procesados.'
+                        : 'Añade una fuente desde «Catálogo» o pulsa «Iniciar automatización».')}
+                </p>
+              </div>
+
+              {activeDisplayJobs.length > 0 ? (
+                <div className="divide-y divide-[#1A2436]">
+                  {activeDisplayJobs.map((j) => {
+                    const dlPct = j.downloadProgressPct ?? (j.status === 'VERIFIED' ? 100 : j.progressPct);
+                    const ulPct = j.uploadProgressPct ?? (j.status === 'VERIFIED' ? 100 : 0);
+                    const displayStatus = j.isStuck ? 'Bloqueado' : STATUS_LABELS_ES[j.status];
+                    const displayTone = j.isStuck ? 'text-[#EF4444]' : STATUS_TONES[j.status];
+                    const showUploadBar =
+                      j.status === 'UPLOADING' ||
+                      j.status === 'UPLOADED' ||
+                      j.status === 'VERIFIED' ||
+                      j.status === 'UPLOAD_PENDING' ||
+                      j.status === 'DOWNLOADED';
+                    const activePct = showUploadBar ? ulPct : dlPct;
+                    const activeBarColor = j.status === 'VERIFIED' ? 'bg-[#22C55E]' : j.isStuck ? 'bg-[#EF4444]' : showUploadBar ? 'bg-[#60A5FA]' : 'bg-[#38BDF8]';
+                    const engineLabel = ENGINE_DISPLAY_NAMES[j.engineUsed || workerSnap?.activeEngineResolved || 'turbo'] || 'Automático';
+
+                    return (
+                      <div key={j.videoId} className="px-6 py-4 space-y-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0 truncate font-medium text-[#E2E8F0]">{j.title}</div>
+                          <span className={`shrink-0 font-medium whitespace-nowrap ${displayTone}`}>
+                            {displayStatus}
+                          </span>
+                        </div>
+
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
+                          <div
+                            className={`h-full transition-all duration-300 ${activeBarColor}`}
+                            style={{ width: `${Math.max(0, Math.min(100, activePct))}%` }}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B] tabular-nums">
+                          <span>
+                            {showUploadBar ? `Subida ${ulPct}%` : `Descarga ${dlPct}%`}
+                            {j.totalBytes > 0
+                              ? ` · ${formatBytes(showUploadBar ? j.bytesUploaded : j.bytesDownloaded)} / ${formatBytes(j.totalBytes)}`
+                              : ''}
+                            {` · ${engineLabel}`}
+                            {j.retryCount > 0 ? ` · Reintento ${j.retryCount}` : ''}
+                            {j.stalledSec && j.stalledSec >= 20 ? (
+                              <span className={j.isStuck ? ' text-[#EF4444]' : ' text-[#FBBF24]'}>
+                                {` · Sin avance ${j.stalledSec}s`}
+                              </span>
+                            ) : null}
+                          </span>
+
+                          {j.driveWebViewLink && (
+                            <a
+                              href={j.driveWebViewLink}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[#60A5FA] hover:underline"
+                            >
+                              Abrir en Drive
+                            </a>
+                          )}
+                        </div>
+
+                        {j.error && <div className="text-[11px] text-[#FCA5A5]">{j.error}</div>}
+                      </div>
+                    );
+                  })}
                 </div>
-              </section>
-
-              {/* Autonomous Watchdog & Recovery Telemetry */}
-              {workerSnap && (
-                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1A2436] pb-3">
-                    <div className="flex items-center gap-2">
-                      <Activity className="h-4 w-4 text-[#22C55E]" />
-                      <h2 className="font-display text-sm font-semibold text-white">Watchdog y recuperación automática</h2>
-                    </div>
-                    <span
-                      className={`text-xs font-semibold ${
-                        workerSnap.recoveryState === 'circuit_open'
-                          ? 'text-[#EF4444]'
-                          : workerSnap.recoveryState === 'recovering'
-                            ? 'text-[#F59E0B]'
-                            : workerSnap.recoveryState === 'degraded'
-                              ? 'text-[#FBBF24]'
-                              : 'text-[#22C55E]'
-                      }`}
-                    >
-                      {workerSnap.recoveryState === 'circuit_open'
-                        ? 'Circuit breaker abierto'
-                        : workerSnap.recoveryState === 'recovering'
-                          ? 'Recuperando tarea bloqueada'
-                          : workerSnap.recoveryState === 'degraded'
-                            ? 'Degradado (reintentos activos)'
-                            : 'Saludable'}
-                    </span>
-                  </div>
-
-                  <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Worker real</div>
-                      <div className="mt-1 font-mono font-medium text-[#E2E8F0]">
-                        {workerSnap.status}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Último avance</div>
-                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
-                        {workerSnap.secondsSinceLastProgress !== null && workerSnap.secondsSinceLastProgress !== undefined
-                          ? `hace ${workerSnap.secondsSinceLastProgress}s`
-                          : '—'}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Ritmo</div>
-                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
-                        {workerSnap.tasksPerMinute ?? 0} /min
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Bloqueadas / recup.</div>
-                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
-                        <span className={(workerSnap.activeStuckCount || 0) > 0 ? 'text-[#F59E0B]' : ''}>
-                          {workerSnap.activeStuckCount ?? 0}
-                        </span>
-                        {' / '}
-                        {workerSnap.stuckTasksRecovered ?? 0}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Reintentos</div>
-                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
-                        {workerSnap.totalRetries ?? stats.retryCount}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-3">
-                      <div className="text-[11px] text-[#64748B]">Última actividad</div>
-                      <div className="mt-1 font-mono tabular-nums text-[#E2E8F0]">
-                        {formatDateTime(workerSnap.lastSystemActivityAt)}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[11px] text-[#94A3B8]">
-                    <span>
-                      Timeout watchdog:{' '}
-                      <span className="font-mono text-[#E2E8F0]">{workerSnap.watchdogTimeoutSec ?? 90}s</span>
-                    </span>
-                    <span>
-                      Circuito fuente:{' '}
-                      <span
-                        className={`font-mono ${
-                          workerSnap.circuitBreakers?.source.state === 'open' ? 'text-[#EF4444]' : 'text-[#22C55E]'
-                        }`}
-                      >
-                        {workerSnap.circuitBreakers?.source.state ?? 'closed'}
-                      </span>
-                    </span>
-                    <span>
-                      Circuito Drive:{' '}
-                      <span
-                        className={`font-mono ${
-                          workerSnap.circuitBreakers?.drive.state === 'open' ? 'text-[#EF4444]' : 'text-[#22C55E]'
-                        }`}
-                      >
-                        {workerSnap.circuitBreakers?.drive.state ?? 'closed'}
-                      </span>
-                    </span>
-                    {workerSnap.driveQuota && workerSnap.driveQuota.availableBytes !== null && (
-                      <span>
-                        Espacio libre en Drive:{' '}
-                        <span className="font-mono text-[#E2E8F0]">
-                          {formatBytes(workerSnap.driveQuota.availableBytes)}
-                        </span>
-                      </span>
-                    )}
-                    <span>
-                      Fuentes auto:{' '}
-                      <span className="font-mono text-[#E2E8F0]">{workerSnap.registeredSourcesCount ?? 0}</span>
-                    </span>
-                  </div>
-                </section>
+              ) : (
+                <div className="px-6 py-8 text-xs text-[#94A3B8]">
+                  No hay transferencias activas en este momento.
+                </div>
               )}
-
-              {/* Scheduler + Connections Row */}
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-6 lg:col-span-7">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <Clock className="h-4 w-4 text-[#60A5FA]" />
-                      <h2 className="font-display text-sm font-semibold text-white">Programación en la nube</h2>
-                    </div>
-                    <label className="flex items-center gap-2 text-xs text-[#94A3B8]">
-                      <span>Frecuencia</span>
-                      <select
-                        value={currentInterval}
-                        onChange={(e) => void handleChangeSchedule(Number(e.target.value))}
-                        className="rounded-lg border border-[#2B3B54] bg-[#0E1420] px-2.5 py-1.5 text-xs text-[#E2E8F0] focus:border-[#3B82F6] focus:outline-none"
-                      >
-                        {SCHEDULE_INTERVAL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-
-                  <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-4">
-                      <div className="text-[11px] text-[#64748B]">Última ejecución</div>
-                      <div className="mt-1 font-mono text-sm tabular-nums text-[#E2E8F0]">
-                        {lastRunText}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-4">
-                      <div className="text-[11px] text-[#64748B]">Próxima ejecución programada</div>
-                      <div className="mt-1 font-mono text-sm tabular-nums text-[#E2E8F0]">
-                        {nextRunText}
-                      </div>
-                    </div>
-                  </div>
-
-                  {automation?.lastRunSummary && (
-                    <p className="mt-4 text-xs text-[#94A3B8]">{automation.lastRunSummary}</p>
-                  )}
-
-                  <div className="mt-5 border-t border-[#1F2A3D] pt-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-[#94A3B8]">Progreso verificado en Drive</span>
-                      <span className="font-mono tabular-nums text-[#E2E8F0]">
-                        {completionPct}% ({stats.verified} / {stats.total}) · {formatBytes(stats.totalBytes)}
-                      </span>
-                    </div>
-                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
-                      <div
-                        className="h-full bg-[#22C55E] transition-all duration-300"
-                        style={{ width: `${completionPct}%` }}
-                      />
-                    </div>
-                    <div className="mt-4 flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleStartProcessing}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B]"
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        Procesar lote pendiente
-                      </button>
-                      <button
-                        type="button"
-                        onClick={workerSnap?.status === 'running' ? handlePause : handleResume}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B]"
-                      >
-                        {workerSnap?.status === 'running' ? (
-                          <Pause className="h-3.5 w-3.5" />
-                        ) : (
-                          <Play className="h-3.5 w-3.5" />
-                        )}
-                        {workerSnap?.status === 'running' ? 'Pausar cola' : 'Reanudar cola'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleStopPending}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-1.5 text-xs font-medium text-[#FCA5A5] hover:bg-[#1E293B]"
-                      >
-                        <Square className="h-3.5 w-3.5" />
-                        Vaciar pendientes
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleExportReport('csv')}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B54] bg-[#151D2C] px-3 py-1.5 text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Exportar CSV
-                      </button>
-                    </div>
-                  </div>
-                </section>
-
-                {/* Connection Status */}
-                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] p-6 lg:col-span-5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="font-display text-sm font-semibold text-white">Estado de conexiones</h2>
-                    <button
-                      type="button"
-                      onClick={handleCheckSource}
-                      disabled={isCheckingSource}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B54] bg-[#151D2C] px-2.5 py-1 text-xs font-medium text-[#E2E8F0] hover:bg-[#1E293B] disabled:opacity-60"
-                    >
-                      {isCheckingSource ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <RefreshCw className="h-3 w-3" />
-                      )}
-                      Comprobar fuente
-                    </button>
-                  </div>
-
-                  <div className="mt-4 space-y-3">
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[#E2E8F0]">Fuente: BiliVault</span>
-                        <span
-                          className={`text-xs font-medium ${
-                            sourceHealth
-                              ? sourceHealth.ok
-                                ? sourceHealth.authenticated
-                                  ? 'text-[#22C55E]'
-                                  : 'text-[#FBBF24]'
-                                : 'text-[#EF4444]'
-                              : health?.remoteBiliVaultConfigured
-                                ? 'text-[#60A5FA]'
-                                : 'text-[#94A3B8]'
-                          }`}
-                        >
-                          {sourceHealth
-                            ? sourceHealth.ok
-                              ? sourceHealth.authenticated
-                                ? 'Autenticada'
-                                : 'Credenciales pendientes'
-                              : 'Sin conexión'
-                            : health?.remoteBiliVaultConfigured
-                              ? 'Configurada'
-                              : 'Pendiente de comprobar'}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-[11px] leading-relaxed text-[#94A3B8]">
-                        {sourceHealth?.message ||
-                          'Conector autorizado a bilivault.onrender.com mediante variables de entorno del servidor.'}
-                      </p>
-                    </div>
-
-                    <div className="rounded-lg border border-[#1F2A3D] bg-[#0E1420] p-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[#E2E8F0]">
-                          Google Drive · {profile.driveRootFolderName || DEFAULT_ROOT_FOLDER}
-                        </span>
-                        <span
-                          className={`inline-flex items-center gap-1 text-xs font-medium ${
-                            driveTokenReady ? 'text-[#22C55E]' : 'text-[#FBBF24]'
-                          }`}
-                        >
-                          {driveTokenReady && <CheckCircle2 className="h-3.5 w-3.5" />}
-                          {driveTokenReady ? 'Conectado' : 'Requiere reconexión'}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-[11px] leading-relaxed text-[#94A3B8]">
-                        {health?.driveOfflineConfigured
-                          ? 'Modo nube 24/7 activo: token offline configurado para subir sin mantener el iPad abierto.'
-                          : profile.driveRootFolderId
-                            ? `Carpeta raíz vinculada (${profile.driveRootFolderId}). Para subir sin iPad abierto, añade GOOGLE_REFRESH_TOKEN en Render.`
-                            : 'Vincula la carpeta Learn Some Magic desde la sección Google Drive.'}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center justify-between rounded-lg border border-[#1F2A3D] bg-[#0E1420] px-4 py-3 text-xs">
-                      <span className="text-[#94A3B8]">Motor multimedia</span>
-                      <span className="font-mono text-[#E2E8F0]">
-                        {health?.ytdlp && workerSnap?.engineMode === 'ytdlp'
-                          ? 'yt-dlp + FFmpeg'
-                          : health?.curl
-                            ? `Turbo curl HTTP/2 8×`
-                            : health?.ffmpeg
-                              ? 'Node 8× + FFmpeg'
-                              : 'Remoto / Render'}
-                      </span>
-                    </div>
-                  </div>
-                </section>
-              </div>
-
-              {/* Recent Activity + Categories */}
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-[#1F2A3D] px-5 py-4">
-                    <div className="flex items-center gap-2">
-                      <Activity className="h-4 w-4 text-[#60A5FA]" />
-                      <h2 className="font-display text-sm font-semibold text-white">Actividad reciente</h2>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('logs')}
-                      className="text-xs text-[#60A5FA] hover:underline"
-                    >
-                      Ver historial
-                    </button>
-                  </div>
-                  {workerSnap && workerSnap.jobs.length > 0 ? (
-                    <div className="divide-y divide-[#1A2436]">
-                      {workerSnap.jobs.slice(0, 6).map((j) => {
-                        const dlPct = j.downloadProgressPct ?? (j.status === 'VERIFIED' ? 100 : j.progressPct);
-                        const ulPct = j.uploadProgressPct ?? (j.status === 'VERIFIED' ? 100 : 0);
-                        return (
-                          <div key={j.videoId} className="px-5 py-3.5 text-xs space-y-2">
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="min-w-0 truncate font-medium text-[#E2E8F0]">{j.title}</div>
-                              <span className={`shrink-0 font-medium ${STATUS_TONES[j.status]}`}>
-                                {STATUS_LABELS_ES[j.status]}
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-3">
-                              <div>
-                                <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
-                                  <span>Descarga</span>
-                                  <span className="font-mono">{dlPct}%</span>
-                                </div>
-                                <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
-                                  <div
-                                    className="h-full bg-[#38BDF8] transition-all duration-300"
-                                    style={{ width: `${dlPct}%` }}
-                                  />
-                                </div>
-                              </div>
-                              <div>
-                                <div className="flex items-center justify-between text-[11px] text-[#94A3B8] tabular-nums">
-                                  <span>Subida a Drive</span>
-                                  <span className="font-mono">{ulPct}%</span>
-                                </div>
-                                <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
-                                  <div
-                                    className="h-full bg-[#22C55E] transition-all duration-300"
-                                    style={{ width: `${ulPct}%` }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#64748B] tabular-nums">
-                              <span>
-                                {j.totalBytes > 0
-                                  ? `${formatBytes(j.status === 'UPLOADING' ? j.bytesUploaded : j.bytesDownloaded)} / ${formatBytes(j.totalBytes)}`
-                                  : 'Esperando metadatos'}
-                                {j.retryCount > 0 ? ` · Reintento ${j.retryCount}` : ''}
-                                {j.stalledSec && j.stalledSec >= 20 ? (
-                                  <span className={j.isStuck ? ' text-[#EF4444]' : ' text-[#FBBF24]'}>
-                                    {` · Sin avance ${j.stalledSec}s`}
-                                  </span>
-                                ) : null}
-                              </span>
-                              {j.driveWebViewLink && (
-                                <a
-                                  href={j.driveWebViewLink}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="text-[#60A5FA] hover:underline"
-                                >
-                                  Abrir en Drive
-                                </a>
-                              )}
-                            </div>
-
-                            {j.error && (
-                              <div className="text-[11px] text-[#FCA5A5]">{j.error}</div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : automation && automation.recentActivity.length > 0 ? (
-                    <div className="divide-y divide-[#1A2436]">
-                      {automation.recentActivity.slice(0, 6).map((act) => (
-                        <div key={act.id} className="flex items-start justify-between gap-3 px-5 py-3 text-xs">
-                          <span className="text-[#E2E8F0]">{act.message}</span>
-                          <span className="shrink-0 font-mono text-[11px] text-[#64748B] tabular-nums">
-                            {formatDateTime(act.ts)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : logs.length > 0 ? (
-                    <div className="divide-y divide-[#1A2436]">
-                      {logs.slice(0, 6).map((entry) => (
-                        <div key={entry.id} className="flex items-start justify-between gap-3 px-5 py-3 text-xs">
-                          <span className="text-[#E2E8F0]">{entry.message}</span>
-                          <span className="shrink-0 font-mono text-[11px] text-[#64748B]">
-                            {entry.phase}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="p-6 text-sm text-[#94A3B8]">
-                      Aún no hay actividad registrada. Pulsa «Ejecutar ahora» o explora un catálogo para comenzar.
-                    </div>
-                  )}
-                </section>
-
-                <section className="rounded-xl border border-[#1F2A3D] bg-[#111827] overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-[#1F2A3D] px-5 py-4">
-                    <h2 className="font-display text-sm font-semibold text-white">Categorías detectadas</h2>
-                    <button
-                      type="button"
-                      onClick={() => setTab('inventory')}
-                      className="text-xs text-[#60A5FA] hover:underline"
-                    >
-                      Ver inventario
-                    </button>
-                  </div>
-                  {categoryBreakdown.length === 0 ? (
-                    <div className="p-6 text-sm text-[#94A3B8]">
-                      Explora una fuente o importa un manifiesto para ver las categorías reales de tu biblioteca.
-                    </div>
-                  ) : (
-                    <div className="divide-y divide-[#1A2436]">
-                      {categoryBreakdown.map(([cat, count]) => (
-                        <div key={cat} className="flex items-center justify-between px-5 py-3 text-xs">
-                          <span className="text-[#E2E8F0]">{cat}</span>
-                          <span className="font-mono tabular-nums text-[#94A3B8]">{count}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              </div>
-            </div>
-          ) : tab === 'explorer' ? (
-            <ExplorerView
-              sources={sources}
-              onSaveDiscovered={handleSaveDiscovered}
-              onDeleteSource={(src) => {
-                setConfirmState({
-                  open: true,
-                  title: `¿Eliminar origen "${src.name}"?`,
-                  description: 'Se eliminará la referencia del origen. Los vídeos ya guardados en el inventario se mantendrán intactos.',
-                  confirmLabel: 'Eliminar',
-                  destructive: true,
-                  action: async () => {
-                    await deleteCatalogSource(user.uid, src.id);
-                    setSources((prev) => prev.filter((s) => s.id !== src.id));
-                    showNotice('info', `Origen "${src.name}" eliminado.`);
-                  },
-                });
-              }}
-            />
-          ) : tab === 'inventory' ? (
-            <InventoryView
-              videos={videos}
-              isClassifying={isClassifying}
-              onClassifyBatch={handleClassifyBatch}
-              onEnqueueVideos={handleEnqueueVideos}
-              onEditClassification={async (video, patch) => {
-                await updateVideoClassification(user.uid, video.id, {
-                  ...patch,
-                  tags: video.tags,
-                  confidence: Math.max(video.confidence || 0, 0.9),
-                  needsReview: false,
-                  status: video.status === 'PENDING' ? 'CLASSIFIED' : video.status,
-                });
-                await refreshWorkspace(user.uid);
-                showNotice('success', 'Clasificación actualizada.');
-              }}
-              onRetryVideo={async (video) => {
-                await resetVideoForRetry(user.uid, video.id);
-                await handleEnqueueVideos([{ ...video, status: 'PENDING', retryCount: 0, retryPass: 0 }]);
-              }}
-              onDeleteVideo={(video) => {
-                setConfirmState({
-                  open: true,
-                  title: `¿Eliminar "${video.normalizedTitle || video.originalTitle}"?`,
-                  description: 'Se eliminará este registro del inventario en la nube (no borra archivos ya guardados en Google Drive).',
-                  confirmLabel: 'Eliminar registro',
-                  destructive: true,
-                  action: async () => {
-                    await deleteVideoRecord(user.uid, video.id);
-                    setVideos((prev) => prev.filter((v) => v.id !== video.id));
-                    showNotice('info', 'Registro eliminado del inventario.');
-                  },
-                });
-              }}
-              onGoExplore={() => setTab('explorer')}
-            />
-          ) : tab === 'drive' && profile ? (
-            <DriveView
-              profile={profile}
-              videos={videos}
-              folders={folders}
-              hasDriveToken={driveTokenReady}
-              onReconnectDrive={handleReconnectDrive}
-              onSyncRootFolder={handleSyncRootFolder}
-              onSyncCategories={handleSyncCategories}
-            />
-          ) : tab === 'logs' ? (
-            <LogsView
-              logs={logs}
-              videos={videos}
-              onRetryAllErrors={handleRetryErrors}
-              onExportReport={handleExportReport}
-            />
-          ) : tab === 'system' && profile ? (
-            <SystemView
-              profile={profile}
-              health={health}
-              onSaveSettings={async (patch) => {
-                await updateVaultProfile(user.uid, patch);
-                setProfile((prev) => (prev ? { ...prev, ...patch } : prev));
-              }}
-            />
-          ) : null}
-        </main>
-      </div>
+            </section>
+          </div>
+        ) : showTechnicalDetails && profile ? (
+          <TechnicalDetailsView
+            activeTab={techTab}
+            onChangeTab={setTechTab}
+            onClose={() => setShowTechnicalDetails(false)}
+            profile={profile}
+            sources={sources}
+            videos={videos}
+            logs={logs}
+            folders={folders}
+            health={health}
+            workerSnap={workerSnap}
+            automation={automation}
+            driveTokenReady={driveTokenReady}
+            isCheckingSource={isCheckingSource}
+            isClassifying={isClassifying}
+            isAutoOrganizing={isAutoOrganizing}
+            organizeProgress={organizeProgress}
+            stats={stats}
+            categoryBreakdown={categoryBreakdown}
+            onChangeEngine={handleChangeEngine}
+            onChangeSchedule={handleChangeSchedule}
+            onCheckSource={handleCheckSource}
+            onRetryErrors={handleRetryErrors}
+            onStopPending={handleStopPending}
+            onAutoOrganizeAll={handleAutoOrganizeAll}
+            onExportReport={handleExportReport}
+            onSaveDiscovered={handleSaveDiscovered}
+            onDeleteSource={(src) => {
+              setConfirmState({
+                open: true,
+                title: `¿Eliminar origen "${src.name}"?`,
+                description:
+                  'Se eliminará la referencia del origen. Los vídeos ya guardados en el inventario se mantendrán intactos.',
+                confirmLabel: 'Eliminar',
+                destructive: true,
+                action: async () => {
+                  await deleteCatalogSource(user.uid, src.id);
+                  setSources((prev) => prev.filter((s) => s.id !== src.id));
+                  showNotice('info', `Origen "${src.name}" eliminado.`);
+                },
+              });
+            }}
+            onClassifyBatch={handleClassifyBatch}
+            onEnqueueVideos={handleEnqueueVideos}
+            onEditClassification={async (video, patch) => {
+              await updateVideoClassification(user.uid, video.id, {
+                ...patch,
+                tags: video.tags,
+                confidence: Math.max(video.confidence || 0, 0.9),
+                needsReview: false,
+                status: video.status === 'PENDING' ? 'CLASSIFIED' : video.status,
+              });
+              await refreshWorkspace(user.uid);
+              showNotice('success', 'Clasificación actualizada.');
+            }}
+            onRetryVideo={async (video) => {
+              await resetVideoForRetry(user.uid, video.id);
+              await handleEnqueueVideos([{ ...video, status: 'PENDING', retryCount: 0, retryPass: 0 }]);
+            }}
+            onDeleteVideo={(video) => {
+              setConfirmState({
+                open: true,
+                title: `¿Eliminar "${video.normalizedTitle || video.originalTitle}"?`,
+                description:
+                  'Se eliminará este registro del inventario en la nube (no borra archivos ya guardados en Google Drive).',
+                confirmLabel: 'Eliminar registro',
+                destructive: true,
+                action: async () => {
+                  await deleteVideoRecord(user.uid, video.id);
+                  setVideos((prev) => prev.filter((v) => v.id !== video.id));
+                  showNotice('info', 'Registro eliminado del inventario.');
+                },
+              });
+            }}
+            onReconnectDrive={handleReconnectDrive}
+            onSyncRootFolder={handleSyncRootFolder}
+            onSyncCategories={handleSyncCategories}
+            onSaveSettings={async (patch) => {
+              await updateVaultProfile(user.uid, patch);
+              setProfile((prev) => (prev ? { ...prev, ...patch } : prev));
+            }}
+          />
+        ) : null}
+      </main>
 
       <ConfirmModal
         open={Boolean(confirmState?.open)}

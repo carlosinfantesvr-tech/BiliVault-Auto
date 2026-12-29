@@ -113,14 +113,14 @@ export const DEFAULT_ORIGIN_URL = 'https://bilivault.onrender.com';
 export const STATUS_LABELS_ES: Record<VideoStatus, string> = {
   PENDING: 'Pendiente',
   DOWNLOADING: 'Descargando',
-  DOWNLOADED: 'Descargado',
-  CLASSIFYING: 'Pendiente',
-  CLASSIFIED: 'Pendiente',
-  UPLOAD_PENDING: 'Subiendo a Drive',
-  UPLOADING: 'Subiendo a Drive',
-  UPLOADED: 'Subiendo a Drive',
+  DOWNLOADED: 'En cola de subida',
+  CLASSIFYING: 'En cola',
+  CLASSIFIED: 'En cola',
+  UPLOAD_PENDING: 'En cola de subida',
+  UPLOADING: 'Subiendo',
+  UPLOADED: 'Verificando',
   VERIFIED: 'Completado',
-  RETRY_PENDING: 'Pendiente',
+  RETRY_PENDING: 'Recuperándose',
   FAILED_FINAL: 'Error',
 };
 
@@ -293,13 +293,19 @@ export interface ClassificationResult {
   needsReview: boolean;
 }
 
-export type DownloadEngineMode = 'turbo' | 'node_parallel' | 'ytdlp' | 'bilivault';
+export type DownloadEngineMode = 'auto' | 'turbo' | 'node_parallel' | 'ytdlp' | 'bilivault';
+export type ConcreteEngineMode = Exclude<DownloadEngineMode, 'auto'>;
 
 export const DOWNLOAD_ENGINE_OPTIONS: Array<{ value: DownloadEngineMode; label: string; hint: string }> = [
   {
+    value: 'auto',
+    label: 'Automático (recomendado)',
+    hint: 'Elige y cambia solo entre curl HTTP/2, Node 8×, yt-dlp y BiliVault según velocidad real y fallos.',
+  },
+  {
     value: 'turbo',
     label: 'Turbo (curl HTTP/2 8×)',
-    hint: 'Motor más rápido en este servidor (5–32 MB/s por vídeo con respaldo automático).',
+    hint: 'Descarga segmentada HTTP/2 paralela con respaldo automático.',
   },
   {
     value: 'node_parallel',
@@ -309,7 +315,7 @@ export const DOWNLOAD_ENGINE_OPTIONS: Array<{ value: DownloadEngineMode; label: 
   {
     value: 'ytdlp',
     label: 'yt-dlp + FFmpeg',
-    hint: 'Ideal en Docker/Render. Si no está instalado, usa Turbo automáticamente.',
+    hint: 'Ideal en Docker/Render y cuando Bilibili bloquea peticiones directas (HTTP 412).',
   },
   {
     value: 'bilivault',
@@ -317,6 +323,17 @@ export const DOWNLOAD_ENGINE_OPTIONS: Array<{ value: DownloadEngineMode; label: 
     hint: 'Delega en bilivault.onrender.com (requiere credenciales activas).',
   },
 ];
+
+export interface EnginePerformanceStat {
+  mode: ConcreteEngineMode;
+  attempts: number;
+  successes: number;
+  failures: number;
+  avgBytesPerSec: number;
+  lastBytesPerSec: number;
+  lastError: string | null;
+  lastUsedAt: string | null;
+}
 
 export type CircuitState = 'closed' | 'open' | 'half_open';
 export type RecoveryState = 'healthy' | 'recovering' | 'degraded' | 'circuit_open';
@@ -339,16 +356,26 @@ export interface WorkerRuntimeSnapshot {
   status: EngineStatus;
   workerInstanceId?: string;
   engineMode: DownloadEngineMode;
+  activeEngineResolved?: ConcreteEngineMode;
   maxConcurrency: number;
+  adaptiveConcurrency?: number;
   curlAvailable: boolean;
   driveOfflineConfigured: boolean;
   activeDownloads: number;
   activeUploads: number;
   queuedCount: number;
+  pendingCount?: number;
+  waitingUploadCount?: number;
+  verifyingCount?: number;
+  completedCount?: number;
+  retryingCount?: number;
+  failedCount?: number;
   totalBytesProcessed: number;
   bytesPerSecond: number;
   downloadBytesPerSecond?: number;
   uploadBytesPerSecond?: number;
+  estimatedSecondsRemaining?: number | null;
+  statusHeadline?: string;
   lastProgressAt?: string | null;
   secondsSinceLastProgress?: number | null;
   tasksPerMinute?: number;
@@ -360,6 +387,10 @@ export interface WorkerRuntimeSnapshot {
   watchdogTimeoutSec?: number;
   registeredSourcesCount?: number;
   isTickActive?: boolean;
+  ramUsageMb?: number;
+  ramTotalMb?: number;
+  cpuCount?: number;
+  engineStats?: EnginePerformanceStat[];
   circuitBreakers?: {
     source: CircuitBreakerSnapshot;
     drive: CircuitBreakerSnapshot;
@@ -377,6 +408,7 @@ export interface WorkerRuntimeSnapshot {
     totalBytes: number;
     retryCount: number;
     retryPass: number;
+    engineUsed?: ConcreteEngineMode;
     error?: string;
     errorPhase?: string;
     tempFileReady: boolean;

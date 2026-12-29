@@ -75,7 +75,12 @@ app.get('/api/health', (_req, res) => {
     ffmpeg: tools.ffmpeg,
     curl: tools.curl,
     engineMode: tools.engineMode,
+    activeEngineResolved: tools.activeEngineResolved,
     maxConcurrency: tools.maxConcurrency,
+    adaptiveConcurrency: tools.adaptiveConcurrency,
+    ramUsageMb: tools.ramUsageMb,
+    ramTotalMb: tools.ramTotalMb,
+    cpuCount: tools.cpuCount,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     remoteBiliVaultConfigured: tools.remoteBiliVaultConfigured,
     driveOfflineConfigured: tools.driveOfflineConfigured,
@@ -186,6 +191,55 @@ app.get('/api/worker/status', requireFirebaseAuth, (req: AuthedRequest, res) => 
   });
 });
 
+// Server-Sent Events stream for real-time dashboard updates without heavy polling
+app.get('/api/worker/stream', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const uid = req.uid!;
+  if (req.driveToken) {
+    worker.setUserDriveToken(uid, req.driveToken);
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let lastPayloadHash = '';
+  const pushSnapshot = () => {
+    try {
+      const payload = {
+        ...worker.getSnapshot(uid),
+        automation: worker.getAutomationSnapshot(),
+        tools: worker.getToolStatus(),
+      };
+      const serialized = JSON.stringify(payload);
+      // Skip identical payloads so idle clients incur near-zero bandwidth and React re-renders
+      const hashKey = `${payload.status}|${payload.activeDownloads}|${payload.activeUploads}|${payload.queuedCount}|${payload.bytesPerSecond}|${payload.completedCount}|${payload.failedCount}|${payload.retryingCount}|${payload.recoveryState}|${serialized.length}|${serialized.slice(-160)}`;
+      if (hashKey === lastPayloadHash) return;
+      lastPayloadHash = hashKey;
+      res.write(`data: ${serialized}\n\n`);
+    } catch {
+      // ignore closed socket errors
+    }
+  };
+
+  pushSnapshot();
+  const unsubscribe = worker.subscribe(pushSnapshot);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      // ignore
+    }
+  }, 15_000);
+  heartbeat.unref?.();
+
+  req.on('close', () => {
+    unsubscribe();
+    clearInterval(heartbeat);
+  });
+});
+
 // Persist active source URLs on the server so unattended cycles detect new videos automatically
 app.post('/api/worker/register-sources', requireFirebaseAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
@@ -274,9 +328,48 @@ app.post('/api/automation/run-now', requireFirebaseAuth, async (req: AuthedReque
   }
 });
 
+// Unified one-click start: checks BiliVault & Drive, syncs pending videos without duplicates,
+// picks optimal engine automatically, recovers errors, and starts parallel download + upload.
+app.post('/api/automation/start-all', requireFirebaseAuth, async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    items: z
+      .array(
+        z.object({
+          videoId: z.string().min(1).max(128),
+          externalId: z.string().min(1).max(160),
+          title: z.string().min(1).max(300),
+          sourceUrl: z.string().min(1).max(1000),
+          category: z.string().min(1).max(80),
+          subcategory: z.string().max(80).default(''),
+          filename: z.string().max(240).optional(),
+          orderIndex: z.number().int().min(0).default(1),
+          rootFolderName: z.string().max(160).optional(),
+          rootFolderId: z.string().max(160).optional(),
+          maxRetries: z.number().int().min(1).max(8).optional(),
+        }),
+      )
+      .max(1000)
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Lista de tareas inválida.' });
+    return;
+  }
+
+  try {
+    const result = await worker.startAllAutomation(req.uid!, req.driveToken, parsed.data.items || []);
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: redactSecrets(err instanceof Error ? err.message : 'Error iniciando automatización.'),
+    });
+  }
+});
+
 app.post('/api/worker/engine', requireFirebaseAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
-    engineMode: z.enum(['turbo', 'node_parallel', 'ytdlp', 'bilivault']).optional(),
+    engineMode: z.enum(['auto', 'turbo', 'node_parallel', 'ytdlp', 'bilivault']).optional(),
     maxConcurrency: z.number().int().min(1).max(6).optional(),
   });
   const parsed = schema.safeParse(req.body);

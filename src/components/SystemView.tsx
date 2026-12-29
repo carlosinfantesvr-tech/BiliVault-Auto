@@ -17,7 +17,12 @@ interface HealthInfo {
   ffmpeg: string | null;
   curl?: string | null;
   engineMode?: string;
+  activeEngineResolved?: string;
   maxConcurrency?: number;
+  adaptiveConcurrency?: number;
+  ramUsageMb?: number;
+  ramTotalMb?: number;
+  cpuCount?: number;
   geminiConfigured: boolean;
   remoteBiliVaultConfigured: boolean;
   driveOfflineConfigured?: boolean;
@@ -179,7 +184,19 @@ export const SystemView: React.FC<SystemViewProps> = ({
             <div className="flex justify-between py-2">
               <span className="text-[#94A3B8]">Motor activo</span>
               <span className="font-mono text-[#E2E8F0]">
-                {health?.engineMode ?? 'turbo'} · {health?.maxConcurrency ?? 1}×
+                {health?.activeEngineResolved || health?.engineMode || 'auto'} · {health?.maxConcurrency ?? 1}×
+              </span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-[#94A3B8]">Concurrencia adaptativa</span>
+              <span className="font-mono tabular-nums text-[#E2E8F0]">
+                {health?.adaptiveConcurrency ?? health?.maxConcurrency ?? 1}× simultáneos
+              </span>
+            </div>
+            <div className="flex justify-between py-2">
+              <span className="text-[#94A3B8]">RAM / CPU</span>
+              <span className="font-mono tabular-nums text-[#E2E8F0]">
+                {health?.ramUsageMb ?? '—'} / {health?.ramTotalMb ?? '—'} MB · {health?.cpuCount ?? 1} núcleo(s)
               </span>
             </div>
             <div className="flex justify-between py-2">

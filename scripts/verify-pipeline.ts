@@ -138,6 +138,8 @@ async function run() {
   assert.equal(classifyPipelineError('Watchdog: tarea bloqueada sin progreso durante 95s'), 'stalled');
   assert.equal(classifyPipelineError('No se encontró un identificador BV válido', 404), 'permanent');
   assert.equal(classifyPipelineError('fetch failed: ECONNRESET', 503), 'temporary');
+  assert.equal(classifyPipelineError('Bilibili /view respondió HTTP 412.', 412), 'temporary');
+  assert.equal(classifyPipelineError('Bilibili /playurl rechazado por anti-bot (HTTP 412 / código -412) para BV1x.', 412), 'temporary');
 
   // 12-15. Restart auto-resume, watchdog orphan/inconsistency recovery, source registration & telemetry
   const tmpAuto = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-auto-'));
@@ -251,11 +253,24 @@ async function run() {
     assert.equal(typeof tSnap.tasksPerMinute, 'number');
     assert.equal(typeof tSnap.downloadBytesPerSecond, 'number');
     assert.equal(typeof tSnap.uploadBytesPerSecond, 'number');
+
+    // 16. Auto engine mode, benchmark stats, plain-Spanish headline & exact status counts
+    reloaded.setEngineConfig({ engineMode: 'auto' });
+    const autoSnap = reloaded.getSnapshot('u1');
+    assert.equal(autoSnap.engineMode, 'auto', 'auto engine mode must be supported');
+    assert.ok(Array.isArray(autoSnap.engineStats) && autoSnap.engineStats.length >= 4, 'engineStats must expose measured records');
+    assert.ok(typeof autoSnap.statusHeadline === 'string' && autoSnap.statusHeadline.length > 0, 'statusHeadline must be populated');
+    assert.equal(typeof autoSnap.pendingCount, 'number');
+    assert.equal(typeof autoSnap.waitingUploadCount, 'number');
+    assert.equal(typeof autoSnap.completedCount, 'number');
+    assert.equal(typeof autoSnap.retryingCount, 'number');
+    assert.equal(typeof autoSnap.failedCount, 'number');
+    assert.ok(autoSnap.estimatedSecondsRemaining === null || typeof autoSnap.estimatedSecondsRemaining === 'number');
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (15/15).');
+  console.log('ALL PIPELINE TESTS PASSED (16/16).');
 }
 
 void run();
