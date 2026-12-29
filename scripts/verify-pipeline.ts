@@ -266,11 +266,125 @@ async function run() {
     assert.equal(typeof autoSnap.retryingCount, 'number');
     assert.equal(typeof autoSnap.failedCount, 'number');
     assert.ok(autoSnap.estimatedSecondsRemaining === null || typeof autoSnap.estimatedSecondsRemaining === 'number');
+
+    // 17. Single bad video failing repeatedly must NOT open global sourceBreaker
+    const tmpIso = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-iso-'));
+    try {
+      const isoDl = path.join(tmpIso, 'dl');
+      const isoSt = path.join(tmpIso, 'state');
+      const isoWorker = new PipelineWorker(isoDl, isoSt);
+      isoWorker.enqueueJobs(
+        'u1',
+        [
+          {
+            videoId: 'bad_1',
+            externalId: 'BV1BadOne',
+            title: 'Bad Video',
+            sourceUrl: 'https://www.bilibili.com/video/BV1BadOne/',
+            category: 'Card Magic',
+            subcategory: '',
+            orderIndex: 1,
+          },
+          {
+            videoId: 'good_2',
+            externalId: 'BV2GoodTwo',
+            title: 'Healthy Video',
+            sourceUrl: 'https://www.bilibili.com/video/BV2GoodTwo/',
+            category: 'Card Magic',
+            subcategory: '',
+            orderIndex: 2,
+          },
+        ],
+        { autoStart: false },
+      );
+
+      // Simulate 5 repeated temporary failures on the SAME video
+      const wAny = isoWorker as unknown as {
+        jobs: Map<string, { status: string; retryCount: number; retryPass: number; maxRetries: number; lockedBy?: string; bytesDownloaded: number; progressPct: number; filename: string }>;
+        jobAbortControllers: Map<string, AbortController>;
+        jobExecTokens: Map<string, { token: symbol; direction: 'download' | 'upload' }>;
+        jobLastProgressAt: Map<string, number>;
+        activeDownloads: number;
+        lastGlobalProgressAt: number;
+        status: string;
+        scheduleRetry: (job: unknown, phase: string, errMessage: string, statusCode?: number) => void;
+      };
+      const badJob = wAny.jobs.get('u1::bad_1')!;
+      for (let i = 0; i < 6; i += 1) {
+        wAny.scheduleRetry(badJob, 'download', 'Watchdog: ola curl sin datos nuevos durante 35s.');
+      }
+      assert.equal(badJob.status, 'FAILED_FINAL', 'Repeatedly failing video must eventually be marked FAILED_FINAL');
+      assert.equal(
+        isoWorker.getSnapshot('u1').circuitBreakers?.source.state,
+        'closed',
+        'Single bad video must NEVER open global source circuit breaker and block healthy videos',
+      );
+      assert.equal(
+        isoWorker.getSnapshot('u1').jobs.find((j) => j.videoId === 'good_2')?.status,
+        'PENDING',
+        'Healthy sibling video must remain ready in queue',
+      );
+
+      // 18-19. 2-stage watchdog: Stage 1 aborts, Stage 2 force-reclaims wedged slot & clears repeated .part stall
+      const goodJob = wAny.jobs.get('u1::good_2')!;
+      const goodKey = 'u1::good_2';
+      const partialPath = path.join(isoDl, `${goodJob.filename}.part`);
+      const metaPath = `${partialPath}.meta`;
+      fs.writeFileSync(partialPath, Buffer.alloc(2048, 7));
+      fs.writeFileSync(metaPath, JSON.stringify({ totalBytes: 8192, chunkSize: 2048, completed: [0] }));
+
+      const stuckCtrl = new AbortController();
+      const stuckToken = Symbol('stuck');
+      goodJob.status = 'DOWNLOADING';
+      goodJob.lockedBy = 'w_test';
+      goodJob.bytesDownloaded = 2048;
+      goodJob.progressPct = 29;
+      wAny.status = 'running';
+      wAny.activeDownloads = 1;
+      wAny.jobAbortControllers.set(goodKey, stuckCtrl);
+      wAny.jobExecTokens.set(goodKey, { token: stuckToken, direction: 'download' });
+      wAny.jobLastProgressAt.set(goodKey, Date.now() - 120_000);
+      wAny.lastGlobalProgressAt = Date.now() - 120_000;
+
+      // 20. Honest zero-speed ETA: must be null when active job is stalled at 0 B/s
+      const stalledSnap = isoWorker.getSnapshot('u1');
+      assert.equal(stalledSnap.estimatedSecondsRemaining, null, 'ETA must be null (never growing hours) when stalled at 0 B/s');
+      assert.ok(stalledSnap.statusHeadline?.includes('0 B/s'), 'Headline must explicitly report 0 B/s stall');
+
+      // Stage 1: aborts controller cleanly
+      const stage1Recovered = isoWorker.runWatchdogSweep(Date.now(), 60_000);
+      assert.ok(stage1Recovered >= 1);
+      assert.equal(stuckCtrl.signal.aborted, true, 'Stage 1 must abort the stalled controller');
+
+      // Stage 2: simulate hung promise refusing to settle 12s after abort
+      isoWorker.runWatchdogSweep(Date.now() + 12_000, 60_000);
+      assert.equal(wAny.activeDownloads, 0, 'Stage 2 must force-reclaim leaked activeDownloads slot');
+      assert.equal(goodJob.lockedBy, undefined, 'Stage 2 must unlock the wedged job');
+      assert.equal(goodJob.status, 'RETRY_PENDING', 'Stalled job must move cleanly to RETRY_PENDING');
+
+      // Trigger a second identical stall at 2048 bytes -> must clean corrupt .part / .part.meta
+      const ctrl2 = new AbortController();
+      const tok2 = Symbol('stuck2');
+      goodJob.status = 'DOWNLOADING';
+      goodJob.lockedBy = 'w_test';
+      goodJob.bytesDownloaded = 2048;
+      wAny.activeDownloads = 1;
+      wAny.jobAbortControllers.set(goodKey, ctrl2);
+      wAny.jobExecTokens.set(goodKey, { token: tok2, direction: 'download' });
+      wAny.jobLastProgressAt.set(goodKey, Date.now() - 120_000);
+      isoWorker.runWatchdogSweep(Date.now(), 60_000);
+      isoWorker.runWatchdogSweep(Date.now() + 12_000, 60_000);
+      assert.equal(fs.existsSync(partialPath), false, 'Repeated stall at same byte offset must delete stuck .part file');
+      assert.equal(fs.existsSync(metaPath), false, 'Repeated stall at same byte offset must delete stuck .part.meta file');
+      assert.equal(wAny.activeDownloads, 0, 'Concurrency counter must return cleanly to 0');
+    } finally {
+      fs.rmSync(tmpIso, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (16/16).');
+  console.log('ALL PIPELINE TESTS PASSED (20/20).');
 }
 
 void run();

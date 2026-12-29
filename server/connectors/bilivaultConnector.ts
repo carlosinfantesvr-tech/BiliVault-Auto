@@ -236,20 +236,34 @@ export class BiliVaultConnector implements VideoSourceConnector {
 
     const jobId = started.id;
     const deadline = Date.now() + 20 * 60 * 1000;
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (req.signal?.aborted) {
+          const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+          return;
+        }
+        const timer = setTimeout(() => {
+          req.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+        req.signal?.addEventListener('abort', onAbort, { once: true });
+      });
 
-    // 2. Poll remote job status
+    let lastProgressSignature = '';
+    let lastProgressAtMs = Date.now();
+    const remoteStallLimitMs = 120_000;
+
+    // 2. Poll remote job status with abort-aware wait and stall detection
     while (Date.now() < deadline) {
-      if (req.signal?.aborted) {
-        const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
-      await new Promise((r) => setTimeout(r, 2500));
-      if (req.signal?.aborted) {
-        const abortErr = new Error('Descarga remota cancelada por pausa o watchdog.');
-        abortErr.name = 'AbortError';
-        throw abortErr;
-      }
+      await sleepAbortable(2500);
       const jobRes = await fetch(`${origin}/api/jobs/${encodeURIComponent(jobId)}`, {
         headers: { Authorization: authHeader },
         signal: combineSignal(15_000),
@@ -265,6 +279,14 @@ export class BiliVaultConnector implements VideoSourceConnector {
 
       const lastLine = job.lines?.[job.lines.length - 1] || '';
       const pctMatch = lastLine.match(/(\d+(?:\.\d+)?)%/);
+      const sig = `${job.status || ''}|${lastLine}`;
+      if (sig !== lastProgressSignature) {
+        lastProgressSignature = sig;
+        lastProgressAtMs = Date.now();
+      } else if (Date.now() - lastProgressAtMs > remoteStallLimitMs) {
+        throw new Error(`Watchdog: trabajo remoto ${jobId} sin progreso durante ${Math.round(remoteStallLimitMs / 1000)}s en BiliVault.`);
+      }
+
       if (pctMatch) {
         req.onProgress?.(Math.min(95, Math.round(Number(pctMatch[1]))), 0, 0);
       }
@@ -274,7 +296,7 @@ export class BiliVaultConnector implements VideoSourceConnector {
       }
 
       if (job.status === 'complete') {
-        // 3. Stream finished MP4 to local temp path
+        // 3. Stream finished MP4 to local temp path with idle timeout and safe close handling
         const fileRes = await fetch(`${origin}/api/files/${encodeURIComponent(jobId)}`, {
           headers: { Authorization: authHeader },
           signal: combineSignal(10 * 60 * 1000),
@@ -290,30 +312,48 @@ export class BiliVaultConnector implements VideoSourceConnector {
         const total = Number(fileRes.headers.get('content-length') || 0);
 
         await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          let idleTimer: NodeJS.Timeout | null = null;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            if (idleTimer) clearTimeout(idleTimer);
+            req.signal?.removeEventListener('abort', onAbort);
+            if (err) reject(err);
+            else resolve();
+          };
+          const resetIdle = () => {
+            if (idleTimer) clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => {
+              const stallErr = new Error('Watchdog: descarga desde BiliVault sin datos durante 45s.');
+              readable.destroy(stallErr);
+              ws.destroy(stallErr);
+              finish(stallErr);
+            }, 45_000);
+          };
           const onAbort = () => {
-            readable.destroy(Object.assign(new Error('Descarga remota cancelada.'), { name: 'AbortError' }));
-            ws.destroy();
+            const abortErr = Object.assign(new Error('Descarga remota cancelada.'), { name: 'AbortError' });
+            readable.destroy(abortErr);
+            ws.destroy(abortErr);
+            finish(abortErr);
           };
           req.signal?.addEventListener('abort', onAbort, { once: true });
-          const cleanup = () => req.signal?.removeEventListener('abort', onAbort);
+          resetIdle();
 
           readable.on('data', (chunk: Buffer) => {
+            resetIdle();
             bytes += chunk.length;
             if (total > 0) {
               req.onProgress?.(Math.min(99, Math.round((bytes / total) * 100)), bytes, total);
             }
           });
-          readable.on('error', (err) => {
-            cleanup();
-            reject(err);
-          });
-          ws.on('error', (err) => {
-            cleanup();
-            reject(err);
-          });
-          ws.on('finish', () => {
-            cleanup();
-            resolve();
+          readable.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+          ws.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+          ws.on('finish', () => finish());
+          ws.on('close', () => {
+            if (!settled) {
+              finish(new Error('El flujo de escritura remoto se cerró inesperadamente.'));
+            }
           });
           readable.pipe(ws);
         });

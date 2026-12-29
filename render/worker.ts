@@ -30,10 +30,14 @@ async function main() {
   });
 
   const refresh = async () => {
-    const token = await getOfflineDriveAccessToken(true);
-    if (token) {
-      worker.setUserDriveToken(OWNER_KEY, token);
-      console.log('[Billy Vault Auto Worker] Token offline de Google Drive renovado.');
+    try {
+      const token = await getOfflineDriveAccessToken(true);
+      if (token) {
+        worker.setUserDriveToken(OWNER_KEY, token);
+        console.log('[Billy Vault Auto Worker] Token offline de Google Drive renovado.');
+      }
+    } catch (err) {
+      console.error('[Billy Vault Auto Worker] Error renovando token offline de Google Drive:', err);
     }
   };
 

@@ -213,8 +213,9 @@ app.get('/api/worker/stream', requireFirebaseAuth, (req: AuthedRequest, res) => 
         tools: worker.getToolStatus(),
       };
       const serialized = JSON.stringify(payload);
-      // Skip identical payloads so idle clients incur near-zero bandwidth and React re-renders
-      const hashKey = `${payload.status}|${payload.activeDownloads}|${payload.activeUploads}|${payload.queuedCount}|${payload.bytesPerSecond}|${payload.completedCount}|${payload.failedCount}|${payload.retryingCount}|${payload.recoveryState}|${serialized.length}|${serialized.slice(-160)}`;
+      // Include stall/ETA/headline so 0 B/s and blocked/recovering transitions always reach the browser live
+      const stalledBucket = typeof payload.secondsSinceLastProgress === 'number' ? Math.floor(payload.secondsSinceLastProgress / 10) : -1;
+      const hashKey = `${payload.status}|${payload.activeDownloads}|${payload.activeUploads}|${payload.queuedCount}|${payload.bytesPerSecond}|${payload.completedCount}|${payload.failedCount}|${payload.retryingCount}|${payload.activeStuckCount}|${payload.estimatedSecondsRemaining ?? 'none'}|${stalledBucket}|${payload.recoveryState}|${payload.statusHeadline}|${serialized.length}`;
       if (hashKey === lastPayloadHash) return;
       lastPayloadHash = hashKey;
       res.write(`data: ${serialized}\n\n`);

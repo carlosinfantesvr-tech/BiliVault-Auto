@@ -18,10 +18,40 @@ function escapeDriveQueryValue(val: string): string {
   return String(val || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+function combineTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  return externalSignal
+    ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) {
+    const err = new Error('Operación cancelada.');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Operación cancelada.');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function driveJsonFetch<T>(
   url: string,
   token: string,
   init: RequestInit = {},
+  externalSignal?: AbortSignal,
+  timeoutMs = 20_000,
 ): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -29,7 +59,7 @@ async function driveJsonFetch<T>(
       Authorization: `Bearer ${token}`,
       ...(init.headers || {}),
     },
-    signal: AbortSignal.timeout(30_000),
+    signal: combineTimeoutSignal(timeoutMs, externalSignal),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -46,6 +76,7 @@ export async function findFolderByName(
   token: string,
   name: string,
   parentId?: string,
+  signal?: AbortSignal,
 ): Promise<DriveFileInfo | null> {
   const parts = [
     `name = '${escapeDriveQueryValue(name)}'`,
@@ -62,7 +93,12 @@ export async function findFolderByName(
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
-  const data = await driveJsonFetch<{ files?: DriveFileInfo[] }>(`${DRIVE_API}/files?${params}`, token);
+  const data = await driveJsonFetch<{ files?: DriveFileInfo[] }>(
+    `${DRIVE_API}/files?${params}`,
+    token,
+    {},
+    signal,
+  );
   return data.files?.[0] || null;
 }
 
@@ -70,8 +106,9 @@ export async function createDriveFolder(
   token: string,
   name: string,
   parentId?: string,
+  signal?: AbortSignal,
 ): Promise<DriveFileInfo> {
-  const existing = await findFolderByName(token, name, parentId);
+  const existing = await findFolderByName(token, name, parentId, signal);
   if (existing) return existing;
 
   const body: Record<string, unknown> = {
@@ -81,11 +118,16 @@ export async function createDriveFolder(
   if (parentId) {
     body.parents = [parentId];
   }
-  return driveJsonFetch<DriveFileInfo>(`${DRIVE_API}/files?fields=id,name,mimeType,webViewLink,parents`, token, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  return driveJsonFetch<DriveFileInfo>(
+    `${DRIVE_API}/files?fields=id,name,mimeType,webViewLink,parents`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    signal,
+  );
 }
 
 const FOLDER_CACHE_TTL_MS = 30 * 60_000;
@@ -106,6 +148,7 @@ export async function ensureDriveFolderPath(
   category: string,
   subcategory?: string,
   rootFolderIdOverride?: string,
+  signal?: AbortSignal,
 ): Promise<{ rootFolderId: string; targetFolderId: string; folderPath: string }> {
   const cleanRootName = clampText(rootFolderName || DEFAULT_ROOT_FOLDER, 120) || DEFAULT_ROOT_FOLDER;
   const cleanCategory = clampText(category || 'Miscellaneous', 70) || 'Miscellaneous';
@@ -124,9 +167,9 @@ export async function ensureDriveFolderPath(
     rootFolder = cachedRoot.value;
   } else {
     if (rootFolderIdOverride) {
-      rootFolder = await getDriveFileMetadata(token, rootFolderIdOverride);
+      rootFolder = await getDriveFileMetadata(token, rootFolderIdOverride, signal);
     } else {
-      rootFolder = await createDriveFolder(token, cleanRootName);
+      rootFolder = await createDriveFolder(token, cleanRootName, undefined, signal);
     }
     folderLookupCache.set(rootKey, { value: rootFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
   }
@@ -137,7 +180,7 @@ export async function ensureDriveFolderPath(
   if (cachedCat && cachedCat.expiresAt > Date.now()) {
     categoryFolder = cachedCat.value;
   } else {
-    categoryFolder = await createDriveFolder(token, cleanCategory, rootFolder.id);
+    categoryFolder = await createDriveFolder(token, cleanCategory, rootFolder.id, signal);
     folderLookupCache.set(catKey, { value: categoryFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
   }
 
@@ -149,7 +192,7 @@ export async function ensureDriveFolderPath(
     if (cachedSub && cachedSub.expiresAt > Date.now()) {
       targetFolder = cachedSub.value;
     } else {
-      targetFolder = await createDriveFolder(token, cleanSub, categoryFolder.id);
+      targetFolder = await createDriveFolder(token, cleanSub, categoryFolder.id, signal);
       folderLookupCache.set(subKey, { value: targetFolder, expiresAt: Date.now() + FOLDER_CACHE_TTL_MS });
     }
     result = {
@@ -172,6 +215,7 @@ export async function ensureDriveFolderPath(
 export async function findExistingVideoByExternalId(
   token: string,
   externalId: string,
+  signal?: AbortSignal,
 ): Promise<DriveFileInfo | null> {
   if (!externalId || externalId.length < 3) return null;
   const qByProp = `appProperties has { key='bilivaultId' and value='${escapeDriveQueryValue(externalId)}' } and trashed = false`;
@@ -182,7 +226,12 @@ export async function findExistingVideoByExternalId(
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
-  const byProp = await driveJsonFetch<{ files?: DriveFileInfo[] }>(`${DRIVE_API}/files?${paramsProp}`, token);
+  const byProp = await driveJsonFetch<{ files?: DriveFileInfo[] }>(
+    `${DRIVE_API}/files?${paramsProp}`,
+    token,
+    {},
+    signal,
+  );
   return byProp.files?.[0] || null;
 }
 
@@ -191,10 +240,11 @@ export async function findExistingVideoInDrive(
   folderId: string,
   fileName: string,
   externalId?: string,
+  signal?: AbortSignal,
 ): Promise<DriveFileInfo | null> {
   // 1. Global lookup by appProperties.bilivaultId (independent of folder/title changes)
   if (externalId) {
-    const byProp = await findExistingVideoByExternalId(token, externalId);
+    const byProp = await findExistingVideoByExternalId(token, externalId, signal);
     if (byProp) return byProp;
   }
 
@@ -207,7 +257,12 @@ export async function findExistingVideoInDrive(
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
-  const byName = await driveJsonFetch<{ files?: DriveFileInfo[] }>(`${DRIVE_API}/files?${paramsName}`, token);
+  const byName = await driveJsonFetch<{ files?: DriveFileInfo[] }>(
+    `${DRIVE_API}/files?${paramsName}`,
+    token,
+    {},
+    signal,
+  );
   if (byName.files?.[0]) return byName.files[0];
 
   // 3. Fallback tag match inside target folder (catches re-ordered/renamed titles like "[BV1xxx]")
@@ -221,19 +276,33 @@ export async function findExistingVideoInDrive(
       supportsAllDrives: 'true',
       includeItemsFromAllDrives: 'true',
     });
-    const byTag = await driveJsonFetch<{ files?: DriveFileInfo[] }>(`${DRIVE_API}/files?${paramsTag}`, token);
+    const byTag = await driveJsonFetch<{ files?: DriveFileInfo[] }>(
+      `${DRIVE_API}/files?${paramsTag}`,
+      token,
+      {},
+      signal,
+    );
     if (byTag.files?.[0]) return byTag.files[0];
   }
 
   return null;
 }
 
-export async function getDriveFileMetadata(token: string, fileId: string): Promise<DriveFileInfo> {
+export async function getDriveFileMetadata(
+  token: string,
+  fileId: string,
+  signal?: AbortSignal,
+): Promise<DriveFileInfo> {
   const params = new URLSearchParams({
     fields: 'id,name,size,mimeType,webViewLink,parents,trashed',
     supportsAllDrives: 'true',
   });
-  return driveJsonFetch<DriveFileInfo>(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?${params}`, token);
+  return driveJsonFetch<DriveFileInfo>(
+    `${DRIVE_API}/files/${encodeURIComponent(fileId)}?${params}`,
+    token,
+    {},
+    signal,
+  );
 }
 
 export async function getDriveStorageQuota(token: string): Promise<{
@@ -298,7 +367,7 @@ export async function uploadFileResumableToDrive(params: {
           source: 'billy-vault-auto',
         },
       }),
-      signal: params.signal || AbortSignal.timeout(30_000),
+      signal: combineTimeoutSignal(25_000, params.signal),
     },
   );
 
@@ -319,7 +388,7 @@ export async function uploadFileResumableToDrive(params: {
   // Step 2: upload in 4 MiB chunks (multiple of 256 KiB) with a reusable buffer
   // so progress % and MB/s update smoothly without buffering whole videos in RAM.
   const chunkSize = 4 * 1024 * 1024;
-  const maxChunkRetries = 3;
+  const maxChunkRetries = 2;
   const reusableBuffer = Buffer.allocUnsafe(Math.min(chunkSize, totalBytes));
 
   const queryCommittedOffset = async (): Promise<{ offset: number; completedMeta?: DriveFileInfo }> => {
@@ -329,9 +398,7 @@ export async function uploadFileResumableToDrive(params: {
         'Content-Length': '0',
         'Content-Range': `bytes */${totalBytes}`,
       },
-      signal: params.signal
-        ? AbortSignal.any([params.signal, AbortSignal.timeout(30_000)])
-        : AbortSignal.timeout(30_000),
+      signal: combineTimeoutSignal(20_000, params.signal),
     });
     if (probeRes.status === 308) {
       const rangeHeader = probeRes.headers.get('range') || '';
@@ -376,9 +443,7 @@ export async function uploadFileResumableToDrive(params: {
             'Content-Type': mimeType,
           },
           body: slice,
-          signal: params.signal
-            ? AbortSignal.any([params.signal, AbortSignal.timeout(90_000)])
-            : AbortSignal.timeout(90_000),
+          signal: combineTimeoutSignal(45_000, params.signal),
         });
 
         if (chunkRes.status === 308) {
@@ -402,7 +467,7 @@ export async function uploadFileResumableToDrive(params: {
 
         if (chunkRes.status >= 500 && chunkRetries < maxChunkRetries) {
           chunkRetries += 1;
-          await new Promise((r) => setTimeout(r, 1500 * chunkRetries));
+          await sleepWithSignal(1200 * chunkRetries, params.signal);
           const recovered = await queryCommittedOffset();
           if (recovered.completedMeta?.id) {
             finalMeta = recovered.completedMeta;
@@ -430,7 +495,7 @@ export async function uploadFileResumableToDrive(params: {
           throw err;
         }
         chunkRetries += 1;
-        await new Promise((r) => setTimeout(r, 1500 * chunkRetries));
+        await sleepWithSignal(1200 * chunkRetries, params.signal);
         try {
           const recovered = await queryCommittedOffset();
           if (recovered.completedMeta?.id) {
@@ -439,8 +504,9 @@ export async function uploadFileResumableToDrive(params: {
             break;
           }
           offset = recovered.offset;
-        } catch {
-          // If probe fails too, retry the current offset on next iteration.
+        } catch (probeErr) {
+          if (probeErr instanceof Error && probeErr.name === 'AbortError') throw probeErr;
+          if (params.signal?.aborted) throw probeErr;
         }
       }
     }

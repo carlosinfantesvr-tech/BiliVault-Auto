@@ -86,10 +86,15 @@ const ENGINE_DISPLAY_NAMES: Record<string, string> = {
   bilivault: 'BiliVault',
 };
 
-function formatEta(seconds: number | null | undefined, pendingCount: number): string {
+function formatEta(
+  seconds: number | null | undefined,
+  pendingCount: number,
+  opts?: { isStalled?: boolean; isRunning?: boolean },
+): string {
   if (pendingCount <= 0) return 'Completado';
+  if (opts?.isStalled) return 'Sin actividad';
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
-    return 'Calculando...';
+    return opts?.isRunning ? 'Calculando...' : 'En pausa';
   }
   if (seconds < 60) return `~${Math.max(1, Math.round(seconds))} s`;
   const mins = Math.round(seconds / 60);
@@ -517,9 +522,18 @@ export default function App() {
   const failedCount = Math.max(stats.failed, workerSnap?.failedCount ?? 0);
   const overallPct = detectedCount > 0 ? Math.min(100, Math.round((completedCount / detectedCount) * 100)) : 0;
 
+  const isStalledNow =
+    workerSnap?.status === 'running' &&
+    (downloadingNow > 0 || uploadingNow > 0) &&
+    totalSpeedBps < 1024 &&
+    ((workerSnap?.activeStuckCount ?? 0) > 0 || (workerSnap?.secondsSinceLastProgress ?? 0) >= 20);
+
   // Determine overall plain-Spanish state
   const overallStatus = useMemo(() => {
-    if (workerSnap?.recoveryState === 'circuit_open' || failedCount > 0 && downloadingNow === 0 && uploadingNow === 0 && workerSnap?.status !== 'running') {
+    if (
+      workerSnap?.recoveryState === 'circuit_open' ||
+      (failedCount > 0 && downloadingNow === 0 && uploadingNow === 0 && pendingCount === 0 && workerSnap?.status !== 'running')
+    ) {
       return {
         label: 'Necesita atención',
         tone: 'text-[#EF4444]',
@@ -527,12 +541,13 @@ export default function App() {
       };
     }
     if (
+      isStalledNow ||
       workerSnap?.recoveryState === 'recovering' ||
       (workerSnap?.activeStuckCount ?? 0) > 0 ||
       ((workerSnap?.retryingCount ?? 0) > 0 && downloadingNow === 0 && uploadingNow === 0)
     ) {
       return {
-        label: 'Recuperándose',
+        label: isStalledNow ? 'Sin actividad · recuperando' : 'Recuperándose',
         tone: 'text-[#F59E0B]',
         icon: AlertTriangle,
       };
@@ -556,7 +571,7 @@ export default function App() {
       tone: 'text-[#94A3B8]',
       icon: Pause,
     };
-  }, [workerSnap, failedCount, downloadingNow, uploadingNow, automation?.enabled]);
+  }, [workerSnap, failedCount, downloadingNow, uploadingNow, pendingCount, isStalledNow, automation?.enabled]);
 
   // Jobs shown under "¿Qué está haciendo ahora?"
   const activeDisplayJobs = useMemo(() => {
@@ -1140,6 +1155,9 @@ export default function App() {
                     {completedCount} de {detectedCount} vídeos completados
                     {' · '}
                     Motor: {activeEngineLabel}
+                    {failedCount > 0
+                      ? ` · ${failedCount} en error${pendingCount > 0 ? ' (la cola continúa)' : ''}`
+                      : ''}
                     {showReconnectButton ? ' · Drive pendiente de reconectar' : ''}
                   </p>
                 </div>
@@ -1179,8 +1197,11 @@ export default function App() {
                   <span className="text-[#94A3B8]">
                     Progreso total: <span className="font-mono font-medium text-white">{overallPct}%</span>
                   </span>
-                  <span className="font-mono text-[#94A3B8]">
-                    {formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount)}
+                  <span className={`font-mono ${isStalledNow ? 'text-[#F59E0B]' : 'text-[#94A3B8]'}`}>
+                    {formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount, {
+                      isStalled: isStalledNow,
+                      isRunning: workerSnap?.status === 'running',
+                    })}
                   </span>
                 </div>
                 <div className="h-2 w-full overflow-hidden rounded-full bg-[#1F2A3D]">
@@ -1220,8 +1241,11 @@ export default function App() {
                 { label: 'Velocidad real', value: `${formatBytes(totalSpeedBps)}/s`, tone: 'text-white' },
                 {
                   label: 'Tiempo estimado',
-                  value: formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount),
-                  tone: 'text-[#CBD5E1]',
+                  value: formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount, {
+                    isStalled: isStalledNow,
+                    isRunning: workerSnap?.status === 'running',
+                  }),
+                  tone: isStalledNow ? 'text-[#F59E0B]' : 'text-[#CBD5E1]',
                 },
                 { label: 'Última actividad', value: formatRelativeTime(lastActivityIso), tone: 'text-[#CBD5E1]' },
               ].map((stat) => (
