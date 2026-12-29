@@ -68,6 +68,7 @@ app.get('/api/health', (_req, res) => {
   const tools = worker.getToolStatus();
   const auto = worker.getAutomationSnapshot();
   const snap = worker.getSnapshot('__health__');
+  const queue = worker.getGlobalQueueDiagnostics();
   res.json({
     ready: true,
     node: process.version,
@@ -91,6 +92,7 @@ app.get('/api/health', (_req, res) => {
     watchdogTimeoutSec: snap.watchdogTimeoutSec,
     registeredSourcesCount: snap.registeredSourcesCount,
     circuitBreakers: snap.circuitBreakers,
+    queue,
     diskUsedBytes: tools.diskUsedBytes,
     diskFreeBytes: tools.diskFreeBytes,
     timestamp: new Date().toISOString(),
@@ -215,7 +217,7 @@ app.get('/api/worker/stream', requireFirebaseAuth, (req: AuthedRequest, res) => 
       const serialized = JSON.stringify(payload);
       // Include stall/ETA/headline so 0 B/s and blocked/recovering transitions always reach the browser live
       const stalledBucket = typeof payload.secondsSinceLastProgress === 'number' ? Math.floor(payload.secondsSinceLastProgress / 10) : -1;
-      const hashKey = `${payload.status}|${payload.activeDownloads}|${payload.activeUploads}|${payload.queuedCount}|${payload.bytesPerSecond}|${payload.completedCount}|${payload.failedCount}|${payload.retryingCount}|${payload.activeStuckCount}|${payload.estimatedSecondsRemaining ?? 'none'}|${stalledBucket}|${payload.recoveryState}|${payload.statusHeadline}|${serialized.length}`;
+      const hashKey = `${payload.status}|${payload.activeDownloads}|${payload.activeUploads}|${payload.queuedCount}|${payload.inProgressCount ?? 0}|${payload.bytesPerSecond}|${payload.completedCount}|${payload.failedCount}|${payload.retryingCount}|${payload.activeStuckCount}|${payload.estimatedSecondsRemaining ?? 'none'}|${stalledBucket}|${payload.recoveryState}|${payload.stopReason ?? ''}|${payload.statusHeadline}|${serialized.length}`;
       if (hashKey === lastPayloadHash) return;
       lastPayloadHash = hashKey;
       res.write(`data: ${serialized}\n\n`);

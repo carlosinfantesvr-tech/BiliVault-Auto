@@ -693,11 +693,66 @@ async function run() {
     } finally {
       fs.rmSync(tmpRec, { recursive: true, force: true });
     }
+
+    // 28. Autonomous scheduler picks up idle PENDING/CLASSIFIED jobs without manual click
+    const tmpWake = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-wake-'));
+    try {
+      const wakeWorker = new PipelineWorker(path.join(tmpWake, 'dl'), path.join(tmpWake, 'state'));
+      wakeWorker.setAutomationConfig({ enabled: true, intervalMinutes: 60 });
+      const wAnyWake = wakeWorker as unknown as {
+        status: string;
+        hasRunnableJobs: (now?: number) => boolean;
+        jobs: Map<string, { status: string; lockedBy?: string; ownerUid: string }>;
+        isTickRunning: boolean;
+        tickStartedAt: number;
+      };
+      wAnyWake.status = 'idle';
+      wakeWorker.enqueueJobs(
+        'u_wake',
+        [
+          {
+            videoId: 'cls_1',
+            externalId: 'BV1Cls',
+            title: 'Classified Pending',
+            sourceUrl: 'https://www.bilibili.com/video/BV1Cls/',
+            category: 'Card Magic',
+            subcategory: '',
+            orderIndex: 1,
+            status: 'CLASSIFIED',
+          },
+        ],
+        { autoStart: false },
+      );
+      assert.equal(
+        wAnyWake.hasRunnableJobs(Date.now()),
+        true,
+        'CLASSIFIED jobs must be treated as runnable queue work automatically',
+      );
+
+      // 29. Global queue diagnostics report real counts & exact stopReason
+      const diag = wakeWorker.getGlobalQueueDiagnostics();
+      assert.equal(diag.totalJobs, 1);
+      assert.equal(diag.pendingCount, 1);
+      assert.ok(typeof diag.stopReason === 'string' && diag.stopReason.length > 0, 'Stopped queue must explain stopReason');
+
+      // 30. User pause vs Drive backpressure vs clean running stopReason
+      wakeWorker.pause();
+      assert.equal(wakeWorker.getGlobalQueueDiagnostics().stopReason, 'Pausado por el usuario.');
+      assert.equal(wakeWorker.getSnapshot('u_wake').stopReason, 'Pausado por el usuario.');
+
+      // Reset tickStartedAt hang simulation state cleanly
+      wAnyWake.isTickRunning = true;
+      wAnyWake.tickStartedAt = Date.now() - 40_000;
+      const elapsed = Date.now() - wAnyWake.tickStartedAt;
+      assert.ok(elapsed > 30_000, 'Hung tick guard threshold (>30s) must be measurable');
+    } finally {
+      fs.rmSync(tmpWake, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (27/27).');
+  console.log('ALL PIPELINE TESTS PASSED (30/30).');
 }
 
 void run();

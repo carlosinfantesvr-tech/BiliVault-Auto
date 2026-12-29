@@ -378,6 +378,7 @@ export interface WorkerRuntimeSnapshot {
   uploadBytesPerSecond?: number;
   estimatedSecondsRemaining?: number | null;
   statusHeadline?: string;
+  stopReason?: string | null;
   lastProgressAt?: string | null;
   secondsSinceLastProgress?: number | null;
   tasksPerMinute?: number;

@@ -250,6 +250,8 @@ export class PipelineWorker {
   private lastBackpressureLogAt = 0;
   private tickTimer: NodeJS.Timeout | null = null;
   private isTickRunning = false;
+  private tickStartedAt = 0;
+  private lastAutoWakeLogAt = 0;
   private readonly workerId = `w_${process.pid}_${Math.random().toString(36).slice(2, 6)}`;
   private ytdlpVersion: string | null = null;
   private ffmpegVersion: string | null = null;
@@ -710,6 +712,7 @@ export class PipelineWorker {
         }
         if (
           job.status === 'PENDING' ||
+          job.status === 'CLASSIFIED' ||
           job.status === 'RETRY_PENDING' ||
           job.status === 'UPLOAD_PENDING' ||
           job.status === 'DOWNLOADED' ||
@@ -1042,7 +1045,7 @@ export class PipelineWorker {
               maxRetries: src.maxRetries || 5,
             };
           });
-          const out = this.enqueueJobs(src.ownerUid, itemsToEnqueue, { autoStart: false });
+          const out = this.enqueueJobs(src.ownerUid, itemsToEnqueue, { autoStart: this.automationEnabled });
           added += out.enqueued;
         }
         this.recordBreakerSuccess(this.sourceBreaker, 'fuente');
@@ -1091,8 +1094,10 @@ export class PipelineWorker {
       enqueued = res.enqueued;
     }
 
-    // Re-enable automation & reset circuit breakers cleanly on explicit user start.
+    // Re-enable automation & reset circuit breakers + cooldowns cleanly on explicit user start.
     this.automationEnabled = true;
+    this.bilibiliRateLimitUntilMs = 0;
+    this.bilibiliRateLimitHits = 0;
     this.nextRunAt = new Date(Date.now() + this.scheduleIntervalMinutes * 60_000).toISOString();
     if (this.sourceBreaker.state === 'open') {
       this.sourceBreaker.state = 'half_open';
@@ -1115,6 +1120,7 @@ export class PipelineWorker {
       (j) =>
         j.ownerUid === ownerUid &&
         (j.status === 'PENDING' ||
+          j.status === 'CLASSIFIED' ||
           j.status === 'RETRY_PENDING' ||
           j.status === 'UPLOAD_PENDING' ||
           j.status === 'DOWNLOADED' ||
@@ -1164,6 +1170,7 @@ export class PipelineWorker {
       ).filter(
         (j) =>
           j.status === 'PENDING' ||
+          j.status === 'CLASSIFIED' ||
           j.status === 'RETRY_PENDING' ||
           j.status === 'UPLOAD_PENDING' ||
           j.status === 'DOWNLOADED' ||
@@ -1225,20 +1232,174 @@ export class PipelineWorker {
     return retried;
   }
 
+  private hasRunnableJobs(now = Date.now()): boolean {
+    for (const j of this.jobs.values()) {
+      if (j.lockedBy) continue;
+      if (
+        j.status === 'PENDING' ||
+        j.status === 'CLASSIFIED' ||
+        j.status === 'UPLOAD_PENDING' ||
+        j.status === 'DOWNLOADED' ||
+        j.status === 'UPLOADED'
+      ) {
+        return true;
+      }
+      if (j.status === 'RETRY_PENDING' && (!j.nextRetryAt || j.nextRetryAt <= now)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   startLoop(): void {
     if (this.tickTimer) return;
     this.tickTimer = setInterval(() => {
+      const now = Date.now();
       // Run watchdog sweep independently so a slow await inside tick() can NEVER freeze recovery.
-      this.runWatchdogSweep(Date.now());
+      this.runWatchdogSweep(now);
+
+      // Guard against an unexpectedly hung tick() (e.g. stalled token refresh)
+      if (this.isTickRunning && this.tickStartedAt > 0 && now - this.tickStartedAt > 30_000) {
+        this.pushActivity('warn', 'Watchdog: ciclo interno del scheduler bloqueado > 30s. Liberando automáticamente.');
+        this.isTickRunning = false;
+        this.tickStartedAt = 0;
+      }
+
+      // Autonomous queue supervisor: if automation is enabled and runnable videos sit idle, wake up immediately.
+      if (this.automationEnabled && this.status === 'idle' && this.hasRunnableJobs(now)) {
+        if (this.pauseAbortController.signal.aborted) {
+          this.pauseAbortController = new AbortController();
+        }
+        this.status = 'running';
+        if (now - this.lastAutoWakeLogAt > 60_000) {
+          this.lastAutoWakeLogAt = now;
+          this.pushActivity('info', 'Scheduler autónomo: detectados vídeos pendientes, reanudando cola automáticamente.');
+        }
+        this.persistState(true);
+      }
+
       void this.tick();
+
       if (this.automationEnabled && this.nextRunAt && !this.isCycleRunning) {
         const dueAt = new Date(this.nextRunAt).getTime();
-        if (Number.isFinite(dueAt) && Date.now() >= dueAt) {
+        if (Number.isFinite(dueAt) && now >= dueAt) {
           void this.runAutomationCycle();
         }
       }
     }, 2000);
     this.tickTimer.unref?.();
+  }
+
+  getGlobalQueueDiagnostics() {
+    let totalJobs = 0;
+    let completedCount = 0;
+    let pendingCount = 0;
+    let inProgressCount = 0;
+    let waitingUploadCount = 0;
+    let retryingCount = 0;
+    let failedCount = 0;
+    let waitingUploadBytes = 0;
+
+    for (const j of this.jobs.values()) {
+      totalJobs += 1;
+      if (j.status === 'VERIFIED') completedCount += 1;
+      else if (j.status === 'FAILED_FINAL') failedCount += 1;
+      else if (j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED') {
+        waitingUploadCount += 1;
+        waitingUploadBytes += Number(j.tempFileSizeBytes || j.bytesDownloaded || j.totalBytes || 0);
+        inProgressCount += 1;
+      } else if (j.status === 'RETRY_PENDING') {
+        retryingCount += 1;
+        inProgressCount += 1;
+      } else if (j.status === 'DOWNLOADING' || j.status === 'UPLOADING' || j.status === 'UPLOADED' || j.status === 'CLASSIFYING') {
+        inProgressCount += 1;
+      } else {
+        pendingCount += 1;
+      }
+    }
+
+    const offlineReady = hasOfflineDriveCredentials();
+    const anyDriveConnected = offlineReady || this.driveTokensByUser.size > 0;
+    const stopReason = this.computeStopReason({
+      waitingUploadCount,
+      waitingUploadBytes,
+      pendingCount,
+      retryingCount,
+      inProgressCount,
+      completedCount,
+      driveConnected: anyDriveConnected,
+      sourceCbState: this.breakerSnapshot(this.sourceBreaker).state,
+      driveCbState: this.breakerSnapshot(this.driveBreaker).state,
+      isGloballyStalled:
+        this.status === 'running' &&
+        (this.activeDownloads > 0 || this.activeUploads > 0) &&
+        this.computeBytesPerSecond() < 1024 &&
+        this.lastGlobalProgressAt > 0 &&
+        Date.now() - this.lastGlobalProgressAt >= 20_000,
+    });
+
+    return {
+      totalJobs,
+      completedCount,
+      pendingCount,
+      inProgressCount,
+      waitingUploadCount,
+      retryingCount,
+      failedCount,
+      activeDownloads: this.activeDownloads,
+      activeUploads: this.activeUploads,
+      stopReason,
+    };
+  }
+
+  private computeStopReason(ctx: {
+    waitingUploadCount: number;
+    waitingUploadBytes: number;
+    pendingCount: number;
+    retryingCount: number;
+    inProgressCount: number;
+    completedCount: number;
+    driveConnected: boolean;
+    sourceCbState: CircuitState;
+    driveCbState: CircuitState;
+    isGloballyStalled: boolean;
+  }): string | null {
+    if (this.status === 'paused') {
+      return 'Pausado por el usuario.';
+    }
+    if (ctx.sourceCbState === 'open') {
+      return 'Fuente temporalmente en pausa (disyuntor abierto tras fallos en varios vídeos distintos). Reintento automático en curso.';
+    }
+    if (ctx.driveCbState === 'open') {
+      return 'Google Drive limitado o sin espacio (disyuntor abierto). Reintento automático en curso.';
+    }
+    if (ctx.waitingUploadCount >= DRIVE_OFFLINE_BACKPRESSURE_COUNT && !ctx.driveConnected) {
+      const gbText = (ctx.waitingUploadBytes / (1024 ** 3)).toFixed(2);
+      return `Descargas nuevas en pausa para proteger el disco: ${ctx.waitingUploadCount} vídeo(s) (${gbText} GB) esperando conexión con Google Drive.`;
+    }
+    if (Date.now() < this.bilibiliRateLimitUntilMs && this.activeDownloads === 0) {
+      const waitSec = Math.max(1, Math.ceil((this.bilibiliRateLimitUntilMs - Date.now()) / 1000));
+      return `Enfriamiento automático anti-HTTP 412 de Bilibili (${waitSec}s restantes).`;
+    }
+    if (ctx.isGloballyStalled) {
+      return 'Sin actividad real (0 B/s). Watchdog preparando cancelación y recuperación automática.';
+    }
+    if (this.activeDownloads > 0 || this.activeUploads > 0) {
+      return null;
+    }
+    if (ctx.waitingUploadCount > 0 && !ctx.driveConnected) {
+      return `Hay ${ctx.waitingUploadCount} vídeo(s) descargados esperando conexión con Google Drive.`;
+    }
+    if (ctx.retryingCount > 0) {
+      return `Esperando turno de reintento automático para ${ctx.retryingCount} vídeo(s).`;
+    }
+    if (ctx.pendingCount === 0 && ctx.inProgressCount === 0 && ctx.completedCount > 0) {
+      return null;
+    }
+    if (this.status !== 'running' && ctx.pendingCount > 0) {
+      return `Cola detenida con ${ctx.pendingCount} vídeo(s) pendientes. Pulsa «Iniciar automatización» para reanudar.`;
+    }
+    return null;
   }
 
   enqueueJobs(
@@ -1721,6 +1882,23 @@ export class PipelineWorker {
       statusHeadline = `Preparando la descarga de ${pendingCount} vídeos pendientes en cola.`;
     }
 
+    const waitingUploadBytes = userJobs
+      .filter((j) => j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED')
+      .reduce((sum, j) => sum + Number(j.tempFileSizeBytes || j.bytesDownloaded || j.totalBytes || 0), 0);
+    const ownerDriveConnected = this.driveTokensByUser.has(ownerUid) || hasOfflineDriveCredentials();
+    const stopReason = this.computeStopReason({
+      waitingUploadCount,
+      waitingUploadBytes,
+      pendingCount,
+      retryingCount,
+      inProgressCount,
+      completedCount,
+      driveConnected: ownerDriveConnected,
+      sourceCbState: sourceCb.state,
+      driveCbState: driveCb.state,
+      isGloballyStalled: isGloballyStalled || activeStuckCount > 0,
+    });
+
     const mem = process.memoryUsage();
     return {
       status: this.status,
@@ -1748,6 +1926,7 @@ export class PipelineWorker {
       uploadBytesPerSecond: ulWin.bps,
       estimatedSecondsRemaining,
       statusHeadline,
+      stopReason,
       lastProgressAt: this.lastGlobalProgressAt > 0 ? new Date(this.lastGlobalProgressAt).toISOString() : null,
       secondsSinceLastProgress,
       tasksPerMinute,
@@ -1980,6 +2159,7 @@ export class PipelineWorker {
   private async tick(): Promise<void> {
     if (this.isTickRunning) return;
     this.isTickRunning = true;
+    this.tickStartedAt = Date.now();
     try {
       const now = Date.now();
       this.runWatchdogSweep(now);
@@ -2022,6 +2202,9 @@ export class PipelineWorker {
             this.activeUploads += 1;
             void this.runUploadAndVerify(job, token, combinedSignal, controller.signal, execToken).finally(() => {
               this.releaseActiveSlot(jobKey, extKey, execToken);
+              setImmediate(() => {
+                if (this.status === 'running') void this.tick();
+              });
             });
           }
         }
@@ -2047,7 +2230,7 @@ export class PipelineWorker {
           totalWaitingUploads >= DRIVE_SATURATED_BACKPRESSURE_COUNT ? 1 : baseDlLimit;
         const offlineDriveReady = hasOfflineDriveCredentials();
         const downloadCandidates = [
-          ...candidates.filter((j) => j.status === 'PENDING'),
+          ...candidates.filter((j) => j.status === 'PENDING' || j.status === 'CLASSIFIED'),
           ...candidates.filter((j) => j.status === 'RETRY_PENDING' && (!j.nextRetryAt || j.nextRetryAt <= now)),
         ];
         for (const job of downloadCandidates) {
@@ -2084,6 +2267,9 @@ export class PipelineWorker {
           this.activeDownloads += 1;
           void this.runDownload(job, combinedSignal, controller.signal, execToken).finally(() => {
             this.releaseActiveSlot(jobKey, extKey, execToken);
+            setImmediate(() => {
+              if (this.status === 'running') void this.tick();
+            });
           });
         }
       }
@@ -2092,6 +2278,7 @@ export class PipelineWorker {
       const remaining = Array.from(this.jobs.values()).some(
         (j) =>
           j.status === 'PENDING' ||
+          j.status === 'CLASSIFIED' ||
           j.status === 'DOWNLOADING' ||
           j.status === 'DOWNLOADED' ||
           j.status === 'UPLOAD_PENDING' ||
@@ -2105,6 +2292,7 @@ export class PipelineWorker {
       }
     } finally {
       this.isTickRunning = false;
+      this.tickStartedAt = 0;
     }
   }
 

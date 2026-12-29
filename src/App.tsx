@@ -223,18 +223,56 @@ export default function App() {
           verifiedAt: typeof v.verifiedAt === 'string' ? v.verifiedAt : undefined,
           totalBytes: v.actualSizeBytes || v.estimatedSizeBytes || 0,
         }));
-      if (verifiedWithDrive.length > 0) {
-        void apiFetch<{ snapshot?: WorkerRuntimeSnapshot }>('/api/worker/reconcile-verified', {
-          method: 'POST',
-          body: JSON.stringify({ records: verifiedWithDrive }),
-        })
-          .then((res) => {
+      const syncPendingAfterReconcile = async () => {
+        if (verifiedWithDrive.length > 0) {
+          try {
+            const res = await apiFetch<{ snapshot?: WorkerRuntimeSnapshot }>('/api/worker/reconcile-verified', {
+              method: 'POST',
+              body: JSON.stringify({ records: verifiedWithDrive }),
+            });
             if (res?.snapshot) setWorkerSnap(res.snapshot);
-          })
-          .catch(() => {
+          } catch {
             // Non-blocking reconciliation
-          });
-      }
+          }
+        }
+
+        // Autonomous queue rebuild after Render ephemeral-disk redeploy:
+        // If automation is enabled in Firestore and unfinished videos exist, automatically
+        // re-sync them into the server queue without waiting for a manual click.
+        const unfinishedItems = data.videos
+          .filter((v) => v.status !== 'VERIFIED' && !v.isDuplicate)
+          .slice(0, 1000)
+          .map((v) => ({
+            videoId: v.id,
+            externalId: v.externalId,
+            title: v.normalizedTitle || v.originalTitle,
+            sourceUrl: v.sourceUrl,
+            category: v.category || 'Miscellaneous',
+            subcategory: v.subcategory || '',
+            filename: v.filename,
+            orderIndex: v.orderIndex,
+            rootFolderName: data.profile.driveRootFolderName || DEFAULT_ROOT_FOLDER,
+            rootFolderId: data.profile.driveRootFolderId,
+            maxRetries: data.profile.maxRetries || 5,
+          }));
+        if (data.profile.automationEnabled && unfinishedItems.length > 0) {
+          try {
+            const res = await apiFetch<{
+              automation?: AutomationSnapshot;
+              snapshot?: WorkerRuntimeSnapshot;
+            }>('/api/automation/start-all', {
+              method: 'POST',
+              body: JSON.stringify({ items: unfinishedItems }),
+            });
+            if (res?.automation) setAutomation(res.automation);
+            if (res?.snapshot) setWorkerSnap(res.snapshot);
+          } catch {
+            // Non-blocking auto-resume
+          }
+        }
+      };
+
+      void syncPendingAfterReconcile();
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Error cargando datos persistentes.');
     } finally {
@@ -1213,14 +1251,22 @@ export default function App() {
                     {downloadingNow > 0 || uploadingNow > 0
                       ? ` · ${downloadingNow} descargando, ${uploadingNow} subiendo`
                       : ''}
+                    {(workerSnap?.retryingCount ?? 0) > 0
+                      ? ` · ${workerSnap?.retryingCount} en reintento`
+                      : ''}
                     {failedCount > 0
-                      ? ` · ${failedCount} en error${unfinishedCount > 0 ? ' (la cola continúa)' : ''}`
+                      ? ` · ${failedCount} error definitivo${unfinishedCount > 0 ? ' (la cola continúa)' : ''}`
                       : ''}
                     {unifiedCounters.completedMissingDriveId > 0
-                      ? ` · ${unifiedCounters.completedMissingDriveId} completado(s) sin ID de Drive`
+                      ? ` · ${unifiedCounters.completedMissingDriveId} sin ID de Drive`
                       : ''}
                     {showReconnectButton ? ' · Drive pendiente de reconectar' : ''}
                   </p>
+                  {workerSnap?.stopReason && (
+                    <p className={`text-xs font-medium ${isStalledNow ? 'text-[#F59E0B]' : 'text-[#FCD34D]'}`}>
+                      Motivo: {workerSnap.stopReason}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -1308,7 +1354,16 @@ export default function App() {
                   }),
                   tone: isStalledNow ? 'text-[#F59E0B]' : 'text-[#CBD5E1]',
                 },
-                { label: 'Última actividad', value: formatRelativeTime(lastActivityIso), tone: 'text-[#CBD5E1]' },
+                {
+                  label: 'Último progreso',
+                  value:
+                    typeof workerSnap?.secondsSinceLastProgress === 'number'
+                      ? workerSnap.secondsSinceLastProgress < 60
+                        ? `Hace ${workerSnap.secondsSinceLastProgress}s`
+                        : `Hace ${Math.floor(workerSnap.secondsSinceLastProgress / 60)} min`
+                      : formatRelativeTime(lastActivityIso),
+                  tone: isStalledNow ? 'text-[#F59E0B]' : 'text-[#CBD5E1]',
+                },
               ].map((stat) => (
                 <div key={stat.label} className="rounded-xl border border-[#1F2A3D] bg-[#111827] px-5 py-4">
                   <div className="text-xs text-[#94A3B8]">{stat.label}</div>
