@@ -266,6 +266,39 @@ app.post('/api/worker/register-sources', requireFirebaseAuth, (req: AuthedReques
   res.json({ registered, total: worker.getSnapshot(req.uid!).registeredSourcesCount ?? registered });
 });
 
+// Non-destructively reconcile Firestore-verified records (with driveFileId) into the server queue
+// so Render ephemeral-disk redeploys never recount or re-download already backed-up videos.
+app.post('/api/worker/reconcile-verified', requireFirebaseAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    records: z
+      .array(
+        z.object({
+          videoId: z.string().min(1).max(160),
+          externalId: z.string().min(1).max(160),
+          title: z.string().max(300),
+          sourceUrl: z.string().min(5).max(1000),
+          category: z.string().max(120).optional(),
+          subcategory: z.string().max(120).optional(),
+          filename: z.string().max(260).optional(),
+          orderIndex: z.number().int().min(0).max(1_000_000).optional(),
+          driveFileId: z.string().min(5).max(160),
+          driveWebViewLink: z.string().max(500).optional(),
+          driveFolderPath: z.string().max(260).optional(),
+          verifiedAt: z.string().max(64).optional(),
+          totalBytes: z.number().min(0).max(100_000_000_000).optional(),
+        }),
+      )
+      .max(1000),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Lista de registros verificados inválida.' });
+    return;
+  }
+  const result = worker.reconcileVerified(req.uid!, parsed.data.records);
+  res.json({ ...result, snapshot: worker.getSnapshot(req.uid!) });
+});
+
 // Protected source connectivity check (BiliVault connector)
 app.get('/api/source/check', requireFirebaseAuth, async (_req: AuthedRequest, res) => {
   try {

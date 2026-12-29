@@ -1420,11 +1420,110 @@ export class PipelineWorker {
     return retried;
   }
 
+  /**
+   * Non-destructively reconciles already-verified Firestore records (with a real driveFileId)
+   * into the server worker queue so post-redeploy source scans never re-download or double-count
+   * completed backups as pending. Never deletes any job or file.
+   */
+  reconcileVerified(
+    ownerUid: string,
+    records: Array<{
+      videoId: string;
+      externalId: string;
+      title: string;
+      sourceUrl: string;
+      category?: string;
+      subcategory?: string;
+      filename?: string;
+      orderIndex?: number;
+      driveFileId: string;
+      driveWebViewLink?: string;
+      driveFolderPath?: string;
+      verifiedAt?: string;
+      totalBytes?: number;
+    }>,
+  ): { reconciled: number; alreadyVerified: number } {
+    let reconciled = 0;
+    let alreadyVerified = 0;
+    const now = new Date().toISOString();
+
+    for (const r of records) {
+      const driveId = (r.driveFileId || '').trim();
+      const ext = (r.externalId || '').trim();
+      if (!driveId || !ext) continue;
+
+      const byId = this.jobs.get(this.jobKey(ownerUid, r.videoId));
+      const byExt = Array.from(this.jobs.values()).find(
+        (j) => j.ownerUid === ownerUid && j.externalId.toLowerCase() === ext.toLowerCase(),
+      );
+      const existing = byId || byExt;
+
+      if (existing && existing.status === 'VERIFIED' && existing.driveFileId) {
+        alreadyVerified += 1;
+        continue;
+      }
+
+      if (existing) {
+        // Never interrupt an active upload; mark idle/pending/retry/error duplicates cleanly as VERIFIED
+        if (!existing.lockedBy) {
+          existing.status = 'VERIFIED';
+          existing.progressPct = 100;
+          existing.driveFileId = driveId;
+          if (r.driveWebViewLink) existing.driveWebViewLink = r.driveWebViewLink;
+          if (r.driveFolderPath) existing.driveFolderPath = r.driveFolderPath;
+          if (r.totalBytes && r.totalBytes > 0) existing.totalBytes = r.totalBytes;
+          existing.verifiedAt = r.verifiedAt || existing.verifiedAt || now;
+          existing.error = undefined;
+          existing.errorPhase = undefined;
+          existing.nextRetryAt = undefined;
+          existing.updatedAt = now;
+          reconciled += 1;
+        }
+        continue;
+      }
+
+      const key = this.jobKey(ownerUid, r.videoId);
+      const orderIndex = r.orderIndex || 0;
+      this.jobs.set(key, {
+        ownerUid,
+        videoId: r.videoId,
+        externalId: ext,
+        title: clampText(r.title, 260) || ext,
+        sourceUrl: r.sourceUrl,
+        category: r.category || 'Miscellaneous',
+        subcategory: r.subcategory || '',
+        filename: r.filename || buildVideoFilename(orderIndex, r.title || ext, ext),
+        orderIndex,
+        rootFolderName: DEFAULT_ROOT_FOLDER,
+        status: 'VERIFIED',
+        progressPct: 100,
+        bytesDownloaded: r.totalBytes || 0,
+        bytesUploaded: r.totalBytes || 0,
+        totalBytes: r.totalBytes || 0,
+        retryCount: 0,
+        retryPass: 0,
+        maxRetries: 5,
+        driveFileId: driveId,
+        driveWebViewLink: r.driveWebViewLink,
+        driveFolderPath: r.driveFolderPath,
+        verifiedAt: r.verifiedAt || now,
+        updatedAt: now,
+      });
+      reconciled += 1;
+    }
+
+    if (reconciled > 0) {
+      this.persistState(true);
+    }
+    return { reconciled, alreadyVerified };
+  }
+
   getSnapshot(ownerUid: string): WorkerRuntimeSnapshot {
     const now = Date.now();
     const userJobs = Array.from(this.jobs.values()).filter((j) => j.ownerUid === ownerUid);
 
     let pendingCount = 0;
+    let inProgressCount = 0;
     let waitingUploadCount = 0;
     let verifyingCount = 0;
     let completedCount = 0;
@@ -1441,12 +1540,25 @@ export class PipelineWorker {
         knownTotalBytesSum += j.totalBytes;
         knownTotalBytesCount += 1;
       }
-      if (j.status === 'PENDING' || j.status === 'CLASSIFYING' || j.status === 'CLASSIFIED') pendingCount += 1;
-      else if (j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED') waitingUploadCount += 1;
-      else if (j.status === 'UPLOADED') verifyingCount += 1;
-      else if (j.status === 'VERIFIED') completedCount += 1;
-      else if (j.status === 'RETRY_PENDING') retryingCount += 1;
-      else if (j.status === 'FAILED_FINAL') failedCount += 1;
+      if (j.status === 'VERIFIED') {
+        completedCount += 1;
+      } else if (j.status === 'FAILED_FINAL') {
+        failedCount += 1;
+      } else if (j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED') {
+        waitingUploadCount += 1;
+        inProgressCount += 1;
+      } else if (j.status === 'UPLOADED') {
+        verifyingCount += 1;
+        inProgressCount += 1;
+      } else if (j.status === 'RETRY_PENDING') {
+        retryingCount += 1;
+        inProgressCount += 1;
+      } else if (j.status === 'DOWNLOADING' || j.status === 'UPLOADING' || j.status === 'CLASSIFYING') {
+        inProgressCount += 1;
+      } else {
+        // PENDING / CLASSIFIED
+        pendingCount += 1;
+      }
     }
 
     const avgFileBytes = knownTotalBytesCount > 0 ? knownTotalBytesSum / knownTotalBytesCount : 0;
@@ -1513,6 +1625,7 @@ export class PipelineWorker {
 
         return {
           videoId: j.videoId,
+          externalId: j.externalId,
           title: j.title,
           status: j.status,
           progressPct: j.progressPct,
@@ -1621,7 +1734,9 @@ export class PipelineWorker {
       activeDownloads: this.activeDownloads,
       activeUploads: this.activeUploads,
       queuedCount,
+      totalCount: userJobs.length,
       pendingCount,
+      inProgressCount,
       waitingUploadCount,
       verifyingCount,
       completedCount,

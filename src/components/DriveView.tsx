@@ -122,14 +122,23 @@ export const DriveView: React.FC<DriveViewProps> = ({
     setVerifyMessage(null);
     setError(null);
     try {
-      const targets = videos.filter((v) => v.driveFileId).slice(0, 25);
+      const targets = videos.filter((v) => v.driveFileId && !v.isDuplicate);
+      const verifiedMissingId = videos.filter(
+        (v) => v.status === 'VERIFIED' && !v.driveFileId && !v.isDuplicate,
+      ).length;
       if (targets.length === 0) {
-        setVerifyMessage('Todavía no hay archivos con driveFileId registrados para verificar.');
+        setVerifyMessage(
+          verifiedMissingId > 0
+            ? `Hay ${verifiedMissingId} vídeo(s) marcados como completados sin driveFileId registrado.`
+            : 'Todavía no hay archivos con driveFileId registrados para verificar.',
+        );
         return;
       }
       let okCount = 0;
       let missingCount = 0;
-      for (const v of targets) {
+      for (let i = 0; i < targets.length; i += 1) {
+        const v = targets[i];
+        setVerifyMessage(`Verificando en Google Drive ${i + 1} / ${targets.length}...`);
         const res = await apiFetch<{ verified: boolean }>(
           '/api/drive/verify-file',
           { method: 'POST', body: JSON.stringify({ fileId: v.driveFileId }) },
@@ -138,7 +147,11 @@ export const DriveView: React.FC<DriveViewProps> = ({
         if (res.verified) okCount += 1;
         else missingCount += 1;
       }
-      setVerifyMessage(`Verificación completada: ${okCount} confirmado(s) en Drive, ${missingCount} no encontrado(s).`);
+      const missingIdNote =
+        verifiedMissingId > 0 ? `, ${verifiedMissingId} sin driveFileId en base de datos` : '';
+      setVerifyMessage(
+        `Verificación real completada (${targets.length} revisados): ${okCount} confirmado(s) en Drive, ${missingCount} no encontrado(s)${missingIdNote}.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Error verificando archivos en Drive.');
     } finally {

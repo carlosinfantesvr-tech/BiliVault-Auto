@@ -615,11 +615,89 @@ async function run() {
     } finally {
       fs.rmSync(tmpTiny, { recursive: true, force: true });
     }
+
+    // 26. Exact 378/129/378 reconciliation bug regression: must yield 378 = 129 + 249 + 0 + 0
+    const { computeUnifiedLibraryCounters } = await import('../src/shared/catalog.ts');
+    const fsVideos = Array.from({ length: 378 }, (_, idx) => {
+      const num = idx + 1;
+      const isDone = num <= 129;
+      return {
+        id: `doc_${num}`,
+        externalId: `BV1Lib${String(num).padStart(4, '0')}`,
+        status: (isDone ? 'VERIFIED' : 'PENDING') as 'VERIFIED' | 'PENDING',
+        driveFileId: isDone && num !== 129 ? `drv_${num}` : undefined, // simulate 1 VERIFIED missing driveFileId
+        isDuplicate: false,
+      };
+    });
+    const freshWorkerJobs = Array.from({ length: 378 }, (_, idx) => {
+      const num = idx + 1;
+      return {
+        videoId: `vid_BV1Lib${String(num).padStart(4, '0')}`, // different videoId from Firestore doc!
+        externalId: `BV1Lib${String(num).padStart(4, '0')}`,
+        status: 'PENDING' as const,
+      };
+    });
+    const reconciledCounts = computeUnifiedLibraryCounters(fsVideos, freshWorkerJobs);
+    assert.equal(reconciledCounts.detected, 378, 'Must deduplicate by externalId to 378 total');
+    assert.equal(reconciledCounts.completed, 129, 'Must preserve 129 verified records');
+    assert.equal(reconciledCounts.pending, 249, 'Pending MUST exclude already completed videos (378 - 129 = 249)');
+    assert.equal(reconciledCounts.inProgress, 0);
+    assert.equal(reconciledCounts.errors, 0);
+    assert.equal(reconciledCounts.completedWithDriveId, 128);
+    assert.equal(reconciledCounts.completedMissingDriveId, 1);
+    assert.equal(
+      reconciledCounts.detected,
+      reconciledCounts.completed + reconciledCounts.pending + reconciledCounts.inProgress + reconciledCounts.errors,
+      'Invariant Detectados = Completados + Pendientes + En proceso + Errores must always hold',
+    );
+
+    // 27. Non-destructive worker.reconcileVerified() aligns fresh queue & preserves server invariant
+    const tmpRec = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-rec-'));
+    try {
+      const recWorker = new PipelineWorker(path.join(tmpRec, 'dl'), path.join(tmpRec, 'state'));
+      recWorker.enqueueJobs(
+        'u_rec',
+        [
+          { videoId: 'vid_BV1', externalId: 'BV1', title: 'One', sourceUrl: 'https://www.bilibili.com/video/BV1/', category: 'Card Magic', subcategory: '', orderIndex: 1 },
+          { videoId: 'vid_BV2', externalId: 'BV2', title: 'Two', sourceUrl: 'https://www.bilibili.com/video/BV2/', category: 'Card Magic', subcategory: '', orderIndex: 2 },
+          { videoId: 'vid_BV3', externalId: 'BV3', title: 'Three', sourceUrl: 'https://www.bilibili.com/video/BV3/', category: 'Card Magic', subcategory: '', orderIndex: 3, status: 'DOWNLOADING' },
+          { videoId: 'vid_BV4', externalId: 'BV4', title: 'Four', sourceUrl: 'https://www.bilibili.com/video/BV4/', category: 'Card Magic', subcategory: '', orderIndex: 4, status: 'FAILED_FINAL' },
+        ],
+        { autoStart: false },
+      );
+      const outRec = recWorker.reconcileVerified('u_rec', [
+        {
+          videoId: 'fs_doc_1',
+          externalId: 'BV1',
+          title: 'One',
+          sourceUrl: 'https://www.bilibili.com/video/BV1/',
+          driveFileId: 'drive_abc123',
+        },
+      ]);
+      assert.equal(outRec.reconciled, 1, 'Must reconcile matching externalId even when videoId differs');
+      const rSnapAfter = recWorker.getSnapshot('u_rec');
+      assert.equal(rSnapAfter.totalCount, 4, 'No jobs may be deleted during reconciliation');
+      assert.equal(rSnapAfter.completedCount, 1);
+      assert.equal(rSnapAfter.pendingCount, 1);
+      assert.equal(rSnapAfter.inProgressCount, 1);
+      assert.equal(rSnapAfter.failedCount, 1);
+      assert.equal(
+        rSnapAfter.totalCount,
+        (rSnapAfter.completedCount || 0) +
+          (rSnapAfter.pendingCount || 0) +
+          (rSnapAfter.inProgressCount || 0) +
+          (rSnapAfter.failedCount || 0),
+        'Server snapshot invariant must hold',
+      );
+      assert.equal(rSnapAfter.jobs.find((j) => j.externalId === 'BV1')?.status, 'VERIFIED');
+    } finally {
+      fs.rmSync(tmpRec, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (25/25).');
+  console.log('ALL PIPELINE TESTS PASSED (27/27).');
 }
 
 void run();

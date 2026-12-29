@@ -364,7 +364,9 @@ export interface WorkerRuntimeSnapshot {
   activeDownloads: number;
   activeUploads: number;
   queuedCount: number;
+  totalCount?: number;
   pendingCount?: number;
+  inProgressCount?: number;
   waitingUploadCount?: number;
   verifyingCount?: number;
   completedCount?: number;
@@ -398,6 +400,7 @@ export interface WorkerRuntimeSnapshot {
   driveQuota?: DriveQuotaSnapshot | null;
   jobs: Array<{
     videoId: string;
+    externalId?: string;
     title: string;
     status: VideoStatus;
     progressPct: number;
@@ -726,3 +729,141 @@ export function canonicalizeSourceUrl(rawUrl: string): string {
   parsed.hash = '';
   return parsed.toString();
 }
+
+export interface UnifiedLibraryCounters {
+  detected: number;
+  completed: number;
+  pending: number;
+  inProgress: number;
+  errors: number;
+  completedWithDriveId: number;
+  completedMissingDriveId: number;
+  duplicatesSkipped: number;
+  firestoreCount: number;
+  workerOnlyCount: number;
+}
+
+const IN_PROGRESS_STATUSES = new Set<VideoStatus>([
+  'DOWNLOADING',
+  'DOWNLOADED',
+  'CLASSIFYING',
+  'UPLOAD_PENDING',
+  'UPLOADING',
+  'UPLOADED',
+  'RETRY_PENDING',
+]);
+
+/**
+ * Computes mutually exclusive library counters by merging persistent Firestore videos
+ * with the live server worker queue deduplicated by externalId (fallback to videoId).
+ *
+ * Guaranteed invariant:
+ *   detected === completed + pending + inProgress + errors
+ */
+export function computeUnifiedLibraryCounters(
+  videos: Array<Pick<VideoRecord, 'id' | 'externalId' | 'status' | 'driveFileId' | 'isDuplicate'>>,
+  workerJobs: Array<{
+    videoId: string;
+    externalId?: string;
+    status: VideoStatus;
+    driveFileId?: string;
+    isStuck?: boolean;
+  }> = [],
+): UnifiedLibraryCounters {
+  interface MergedEntry {
+    fsStatus?: VideoStatus;
+    fsDriveFileId?: string;
+    workerStatus?: VideoStatus;
+    workerDriveFileId?: string;
+    workerStuck?: boolean;
+  }
+
+  const merged = new Map<string, MergedEntry>();
+  const videoIdToKey = new Map<string, string>();
+  let duplicatesSkipped = 0;
+  let firestoreCount = 0;
+
+  for (const v of videos) {
+    if (v.isDuplicate) {
+      duplicatesSkipped += 1;
+      continue;
+    }
+    const ext = (v.externalId || '').trim().toLowerCase();
+    const key = ext || `id:${v.id}`;
+    if (merged.has(key)) {
+      duplicatesSkipped += 1;
+      const existing = merged.get(key)!;
+      if (v.status === 'VERIFIED') existing.fsStatus = 'VERIFIED';
+      if (v.driveFileId && !existing.fsDriveFileId) existing.fsDriveFileId = v.driveFileId;
+      videoIdToKey.set(v.id, key);
+      continue;
+    }
+    firestoreCount += 1;
+    videoIdToKey.set(v.id, key);
+    merged.set(key, {
+      fsStatus: v.status,
+      fsDriveFileId: v.driveFileId,
+    });
+  }
+
+  let workerOnlyCount = 0;
+  for (const j of workerJobs) {
+    const ext = (j.externalId || '').trim().toLowerCase();
+    const key = (ext && merged.has(ext) ? ext : videoIdToKey.get(j.videoId)) || ext || `id:${j.videoId}`;
+    const existing = merged.get(key);
+    if (existing) {
+      existing.workerStatus = j.status;
+      if (j.driveFileId) existing.workerDriveFileId = j.driveFileId;
+      if (j.isStuck) existing.workerStuck = true;
+    } else {
+      workerOnlyCount += 1;
+      merged.set(key, {
+        workerStatus: j.status,
+        workerDriveFileId: j.driveFileId,
+        workerStuck: j.isStuck,
+      });
+    }
+  }
+
+  let completed = 0;
+  let pending = 0;
+  let inProgress = 0;
+  let errors = 0;
+  let completedWithDriveId = 0;
+  let completedMissingDriveId = 0;
+
+  for (const entry of merged.values()) {
+    const driveFileId = entry.fsDriveFileId || entry.workerDriveFileId;
+    const isCompleted = entry.fsStatus === 'VERIFIED' || entry.workerStatus === 'VERIFIED';
+
+    if (isCompleted) {
+      completed += 1;
+      if (driveFileId) completedWithDriveId += 1;
+      else completedMissingDriveId += 1;
+      continue;
+    }
+
+    const effectiveStatus: VideoStatus = entry.workerStatus || entry.fsStatus || 'PENDING';
+    if (entry.workerStuck || IN_PROGRESS_STATUSES.has(effectiveStatus)) {
+      inProgress += 1;
+    } else if (effectiveStatus === 'FAILED_FINAL') {
+      errors += 1;
+    } else {
+      pending += 1;
+    }
+  }
+
+  return {
+    detected: merged.size,
+    completed,
+    pending,
+    inProgress,
+    errors,
+    completedWithDriveId,
+    completedMissingDriveId,
+    duplicatesSkipped,
+    firestoreCount,
+    workerOnlyCount,
+  };
+}
+

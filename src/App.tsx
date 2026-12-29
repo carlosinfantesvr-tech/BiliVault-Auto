@@ -17,6 +17,7 @@ import {
   STATUS_TONES,
   buildDriveFolderPath,
   buildVideoFilename,
+  computeUnifiedLibraryCounters,
   formatBytes,
   quickOrganizeVideoMetadata,
   type AutomationSnapshot,
@@ -167,6 +168,11 @@ export default function App() {
     setBanner({ tone, text });
   }, []);
 
+  const videosRef = useRef<VideoRecord[]>([]);
+  useEffect(() => {
+    videosRef.current = videos;
+  }, [videos]);
+
   const refreshWorkspace = useCallback(async (uid: string) => {
     setLoadingWorkspace(true);
     setWorkspaceError(null);
@@ -195,6 +201,39 @@ export default function App() {
         }).catch(() => {
           // Non-blocking sync
         });
+      }
+
+      // Reconcile verified Firestore records that actually have a driveFileId so Render
+      // ephemeral-disk redeploys never re-download or double-count them as pending.
+      const verifiedWithDrive = data.videos
+        .filter((v) => v.status === 'VERIFIED' && Boolean(v.driveFileId) && !v.isDuplicate)
+        .slice(0, 1000)
+        .map((v) => ({
+          videoId: v.id,
+          externalId: v.externalId,
+          title: v.normalizedTitle || v.originalTitle,
+          sourceUrl: v.sourceUrl,
+          category: v.category || 'Miscellaneous',
+          subcategory: v.subcategory || '',
+          filename: v.filename,
+          orderIndex: v.orderIndex,
+          driveFileId: v.driveFileId!,
+          driveWebViewLink: v.driveWebViewLink,
+          driveFolderPath: v.driveFolderPath,
+          verifiedAt: typeof v.verifiedAt === 'string' ? v.verifiedAt : undefined,
+          totalBytes: v.actualSizeBytes || v.estimatedSizeBytes || 0,
+        }));
+      if (verifiedWithDrive.length > 0) {
+        void apiFetch<{ snapshot?: WorkerRuntimeSnapshot }>('/api/worker/reconcile-verified', {
+          method: 'POST',
+          body: JSON.stringify({ records: verifiedWithDrive }),
+        })
+          .then((res) => {
+            if (res?.snapshot) setWorkerSnap(res.snapshot);
+          })
+          .catch(() => {
+            // Non-blocking reconciliation
+          });
       }
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Error cargando datos persistentes.');
@@ -258,12 +297,26 @@ export default function App() {
 
       const syncJobs = async () => {
         const updatedMap = new Map<string, WorkerRuntimeSnapshot['jobs'][number]>();
+        const existingById = new Map<string, VideoRecord>();
+        const existingByExt = new Map<string, VideoRecord>();
+        for (const v of videosRef.current) {
+          existingById.set(v.id, v);
+          if (v.externalId) existingByExt.set(v.externalId.toLowerCase(), v);
+        }
         for (const job of snap.jobs) {
+          const matchedExisting =
+            existingById.get(job.videoId) ||
+            (job.externalId ? existingByExt.get(job.externalId.toLowerCase()) : undefined);
+          // Never let a fresh/redeployed server worker overwrite an already VERIFIED Firestore record back to PENDING.
+          if (matchedExisting && matchedExisting.status === 'VERIFIED' && job.status !== 'VERIFIED') {
+            continue;
+          }
+          const targetDocId = matchedExisting?.id || job.videoId;
           const sig = `${job.status}|${job.retryCount}|${job.driveFileId || ''}|${job.error || ''}`;
-          if (lastSyncedJobStatusRef.current.get(job.videoId) === sig) continue;
-          lastSyncedJobStatusRef.current.set(job.videoId, sig);
+          if (lastSyncedJobStatusRef.current.get(targetDocId) === sig) continue;
+          lastSyncedJobStatusRef.current.set(targetDocId, sig);
           try {
-            await syncVideoRuntimeProgress(user.uid, job.videoId, {
+            await syncVideoRuntimeProgress(user.uid, targetDocId, {
               status: job.status,
               retryCount: job.retryCount,
               retryPass: job.retryPass,
@@ -275,7 +328,7 @@ export default function App() {
               ...(job.driveFolderPath ? { driveFolderPath: job.driveFolderPath } : {}),
               ...(job.status === 'VERIFIED' ? { verifiedAt: job.updatedAt } : {}),
             });
-            updatedMap.set(job.videoId, job);
+            updatedMap.set(targetDocId, job);
           } catch {
             // Avoid interrupting stream if Firestore rejects a verified-locked update
           }
@@ -507,19 +560,21 @@ export default function App() {
       .slice(0, 8);
   }, [videos]);
 
-  // Accurate unified metrics combining persistent Firestore catalog + live server snapshot
-  const detectedCount = Math.max(stats.total, workerSnap?.jobs.length ?? 0);
-  const completedCount = Math.max(stats.verified, workerSnap?.completedCount ?? 0);
-  const pendingCount = Math.max(
-    0,
-    workerSnap && workerSnap.jobs.length >= stats.total
-      ? (workerSnap.pendingCount ?? 0) + (workerSnap.waitingUploadCount ?? 0) + (workerSnap.retryingCount ?? 0) + (workerSnap.verifyingCount ?? 0) + (workerSnap.activeDownloads ?? 0) + (workerSnap.activeUploads ?? 0)
-      : stats.pending,
+  // Mathematically consistent mutually-exclusive counters:
+  // Detectados === Completados + Pendientes + En proceso + Errores (deduplicated by externalId)
+  const unifiedCounters = useMemo(
+    () => computeUnifiedLibraryCounters(videos, workerSnap?.jobs || []),
+    [videos, workerSnap?.jobs],
   );
+  const detectedCount = unifiedCounters.detected;
+  const completedCount = unifiedCounters.completed;
+  const pendingCount = unifiedCounters.pending;
+  const inProgressCount = unifiedCounters.inProgress;
+  const failedCount = unifiedCounters.errors;
+  const unfinishedCount = pendingCount + inProgressCount;
   const downloadingNow = workerSnap?.activeDownloads ?? 0;
   const uploadingNow = workerSnap?.activeUploads ?? 0;
   const totalSpeedBps = workerSnap?.bytesPerSecond ?? 0;
-  const failedCount = Math.max(stats.failed, workerSnap?.failedCount ?? 0);
   const overallPct = detectedCount > 0 ? Math.min(100, Math.round((completedCount / detectedCount) * 100)) : 0;
 
   const isStalledNow =
@@ -1155,8 +1210,14 @@ export default function App() {
                     {completedCount} de {detectedCount} vídeos completados
                     {' · '}
                     Motor: {activeEngineLabel}
+                    {downloadingNow > 0 || uploadingNow > 0
+                      ? ` · ${downloadingNow} descargando, ${uploadingNow} subiendo`
+                      : ''}
                     {failedCount > 0
-                      ? ` · ${failedCount} en error${pendingCount > 0 ? ' (la cola continúa)' : ''}`
+                      ? ` · ${failedCount} en error${unfinishedCount > 0 ? ' (la cola continúa)' : ''}`
+                      : ''}
+                    {unifiedCounters.completedMissingDriveId > 0
+                      ? ` · ${unifiedCounters.completedMissingDriveId} completado(s) sin ID de Drive`
                       : ''}
                     {showReconnectButton ? ' · Drive pendiente de reconectar' : ''}
                   </p>
@@ -1198,7 +1259,7 @@ export default function App() {
                     Progreso total: <span className="font-mono font-medium text-white">{overallPct}%</span>
                   </span>
                   <span className={`font-mono ${isStalledNow ? 'text-[#F59E0B]' : 'text-[#94A3B8]'}`}>
-                    {formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount, {
+                    {formatEta(workerSnap?.estimatedSecondsRemaining, unfinishedCount, {
                       isStalled: isStalledNow,
                       isRunning: workerSnap?.status === 'running',
                     })}
@@ -1230,18 +1291,18 @@ export default function App() {
               </div>
             </section>
 
-            {/* Clean single-elevation 8-stat grid */}
+            {/* Clean single-elevation 8-stat grid: Detectados = Completados + Pendientes + En proceso + Errores */}
             <section className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               {[
                 { label: 'Detectados', value: String(detectedCount), tone: 'text-white' },
                 { label: 'Completados', value: String(completedCount), tone: 'text-[#22C55E]' },
                 { label: 'Pendientes', value: String(pendingCount), tone: 'text-[#FBBF24]' },
-                { label: 'Descargando ahora', value: String(downloadingNow), tone: 'text-[#38BDF8]' },
-                { label: 'Subiendo ahora', value: String(uploadingNow), tone: 'text-[#60A5FA]' },
+                { label: 'En proceso', value: String(inProgressCount), tone: 'text-[#38BDF8]' },
+                { label: 'Errores', value: String(failedCount), tone: failedCount > 0 ? 'text-[#EF4444]' : 'text-[#94A3B8]' },
                 { label: 'Velocidad real', value: `${formatBytes(totalSpeedBps)}/s`, tone: 'text-white' },
                 {
                   label: 'Tiempo estimado',
-                  value: formatEta(workerSnap?.estimatedSecondsRemaining, pendingCount, {
+                  value: formatEta(workerSnap?.estimatedSecondsRemaining, unfinishedCount, {
                     isStalled: isStalledNow,
                     isRunning: workerSnap?.status === 'running',
                   }),
