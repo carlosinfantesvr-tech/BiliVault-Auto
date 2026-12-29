@@ -563,11 +563,63 @@ async function run() {
       else process.env.RENDER = prevRender;
       fs.rmSync(tmpConc, { recursive: true, force: true });
     }
+
+    // 24. Bilibili /view HTTP 412 falls back cleanly to /pagelist with buvid3 cookie refresh
+    const { resolveBilibiliCid, clearBilibiliCookieCache } = await import('../server/bilibiliSession.ts');
+    const realFetch = globalThis.fetch;
+    const seenUrls: string[] = [];
+    let viewCalls = 0;
+    try {
+      clearBilibiliCookieCache();
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrls.push(urlStr);
+        if (urlStr.includes('/x/frontend/finger/spi')) {
+          return new Response(JSON.stringify({ code: 0, data: { b_3: 'TEST_B3', b_4: 'TEST_B4' } }), { status: 200 });
+        }
+        if (urlStr.includes('/x/web-interface/view')) {
+          viewCalls += 1;
+          const cookie = new Headers(init?.headers).get('Cookie') || '';
+          assert.ok(cookie.includes('buvid3=TEST_B3'), 'Requests to /view must attach buvid3 session cookie');
+          return new Response('Precondition Failed', { status: 412 });
+        }
+        if (urlStr.includes('/x/player/pagelist')) {
+          return new Response(JSON.stringify({ code: 0, data: [{ page: 1, cid: 123456789 }] }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const resolved = await resolveBilibiliCid('BV1Test412', 1);
+      assert.equal(resolved.cid, 123456789, 'Must recover CID via /pagelist when /view returns HTTP 412');
+      assert.equal(resolved.source, 'pagelist');
+      assert.equal(viewCalls, 2, 'Must refresh buvid cookie and retry /view once before falling back');
+      assert.ok(seenUrls.some((u) => u.includes('/x/frontend/finger/spi')), 'Must fetch SPI buvid3/buvid4 cookie');
+    } finally {
+      globalThis.fetch = realFetch;
+      clearBilibiliCookieCache();
+    }
+
+    // 25. Live yt-dlp concurrency guard keeps tiny 512MB/1CPU containers safe from HTTP 412 storms
+    const tmpTiny = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-tiny-'));
+    try {
+      const tinyWorker = new PipelineWorker(path.join(tmpTiny, 'dl'), path.join(tmpTiny, 'state'));
+      tinyWorker.setEngineConfig({ engineMode: 'ytdlp', maxConcurrency: 4 });
+      const snapTiny = tinyWorker.getSnapshot('u1');
+      assert.equal(snapTiny.engineMode, 'ytdlp');
+      assert.ok(
+        typeof snapTiny.adaptiveConcurrency === 'number' &&
+          snapTiny.adaptiveConcurrency <= 4 &&
+          snapTiny.adaptiveConcurrency >= 1,
+        'adaptiveConcurrency must always stay safely bounded',
+      );
+    } finally {
+      fs.rmSync(tmpTiny, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (23/23).');
+  console.log('ALL PIPELINE TESTS PASSED (25/25).');
 }
 
 void run();

@@ -7,6 +7,7 @@ import {
   type DiscoveredVideoCandidate,
   type SourceType,
 } from '../src/shared/catalog.ts';
+import { fetchBilibiliJson } from './bilibiliSession.ts';
 import { validateSafeExternalUrl, probeBinaryVersion } from './security.ts';
 
 const BILIBILI_HEADERS = {
@@ -47,6 +48,15 @@ function makeFallbackExternalId(canonicalUrl: string): string {
 }
 
 async function fetchJsonSafe(url: string, referer?: string, headersExtra?: Record<string, string>) {
+  if (/^https:\/\/api\.bilibili\.com\//i.test(url) && !headersExtra) {
+    const res = await fetchBilibiliJson(url, referer || 'https://www.bilibili.com/', undefined, 12_000);
+    if (!res.ok || !res.data) {
+      const err = new Error(`HTTP ${res.status} al consultar origen.`) as Error & { statusCode?: number };
+      err.statusCode = res.status;
+      throw err;
+    }
+    return res.data;
+  }
   const headers: Record<string, string> = {
     ...BILIBILI_HEADERS,
     ...(referer ? { Referer: referer } : {}),
@@ -58,7 +68,9 @@ async function fetchJsonSafe(url: string, referer?: string, headersExtra?: Recor
     signal: AbortSignal.timeout(12_000),
   });
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status} al consultar origen.`);
+    const err = new Error(`HTTP ${res.status} al consultar origen.`) as Error & { statusCode?: number };
+    err.statusCode = res.status;
+    throw err;
   }
   const text = await res.text();
   if (text.length > 6 * 1024 * 1024) {

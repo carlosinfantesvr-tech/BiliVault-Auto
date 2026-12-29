@@ -24,6 +24,12 @@ import {
   type VideoStatus,
   type WorkerRuntimeSnapshot,
 } from '../src/shared/catalog.ts';
+import {
+  clearBilibiliCookieCache,
+  getBilibiliCookieHeader,
+  resolveBilibiliCid,
+  resolveBilibiliPlayUrl,
+} from './bilibiliSession.ts';
 import { bilivaultConnector } from './connectors/bilivaultConnector.ts';
 import type { SourceHealthResult } from './connectors/types.ts';
 import {
@@ -219,6 +225,8 @@ export class PipelineWorker {
   private notifyTimer: NodeJS.Timeout | null = null;
   private pauseAbortController = new AbortController();
   private remoteAuthFailedUntil = 0;
+  private bilibiliRateLimitUntilMs = 0;
+  private bilibiliRateLimitHits = 0;
   private status: EngineStatus = 'idle';
   private engineMode: DownloadEngineMode = 'auto';
   private maxConcurrency = 1;
@@ -516,11 +524,16 @@ export class PipelineWorker {
   }
 
   private effectiveDownloadConcurrency(): number {
-    if (this.userOverrodeConcurrency) return this.maxConcurrency;
+    const totalMemMb = getContainerMemoryTotalMb();
+    const cpuCount = getContainerCpuCount();
+    const isTinyContainer = totalMemMb <= 650 || cpuCount <= 1;
+    // Prevent 4 parallel yt-dlp processes from OOM-killing or triggering Bilibili HTTP 412 on 512MB/1CPU Render containers.
+    const hardCap = isTinyContainer ? (this.engineMode === 'ytdlp' ? 1 : 2) : 6;
+    if (this.userOverrodeConcurrency) return Math.max(1, Math.min(hardCap, this.maxConcurrency));
     if (this.engineMode === 'auto') {
-      return Math.max(1, Math.min(4, this.getAdaptiveConcurrency()));
+      return Math.max(1, Math.min(hardCap, this.getAdaptiveConcurrency()));
     }
-    return this.maxConcurrency;
+    return Math.max(1, Math.min(hardCap, this.maxConcurrency));
   }
 
   private recordEngineOutcome(
@@ -2066,37 +2079,90 @@ export class PipelineWorker {
         const useYtDlp = resolvedEngine === 'ytdlp' && Boolean(this.ytdlpVersion);
         const useRemote = resolvedEngine === 'bilivault';
 
+        const downloadRemoteBiliVault = () =>
+          bilivaultConnector.downloadMedia({
+            sourceUrl: safeCheck.url,
+            targetPath,
+            externalId: job.externalId,
+            signal,
+            onProgress: (pct, bytes, total) => {
+              const delta = Math.max(0, bytes - job.bytesDownloaded);
+              job.progressPct = pct;
+              if (bytes > 0) job.bytesDownloaded = bytes;
+              if (total > 0) job.totalBytes = total;
+              this.markJobProgress(job, delta, 'download');
+            },
+          });
+
+        if (isBilibiliUrl && Date.now() < this.bilibiliRateLimitUntilMs) {
+          if (bilivaultConnector.hasCredentials() && Date.now() >= this.remoteAuthFailedUntil) {
+            job.engineUsed = 'bilivault';
+            this.pushActivity(
+              'info',
+              `Bilibili en enfriamiento anti-412: usando conector remoto BiliVault para "${job.title}".`,
+            );
+            await downloadRemoteBiliVault();
+            return;
+          }
+          const waitSec = Math.max(10, Math.ceil((this.bilibiliRateLimitUntilMs - Date.now()) / 1000));
+          const coolErr = new Error(
+            `Bilibili HTTP 412: enfriamiento anti-bot activo (${waitSec}s restantes).`,
+          ) as Error & { statusCode?: number };
+          coolErr.statusCode = 412;
+          throw coolErr;
+        }
+
         if (useYtDlp) {
           try {
             await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
+            this.bilibiliRateLimitHits = 0;
             this.recordEngineOutcome('ytdlp', true, fs.existsSync(targetPath) ? fs.statSync(targetPath).size : 0, Date.now() - dlStartMs);
           } catch (ytErr) {
             if (this.isAbortError(ytErr) || signal.aborted) throw ytErr;
-            this.recordEngineOutcome('ytdlp', false, 0, Date.now() - dlStartMs, ytErr instanceof Error ? ytErr.message : String(ytErr));
+            const ytMsg = ytErr instanceof Error ? ytErr.message : String(ytErr);
+            this.recordEngineOutcome('ytdlp', false, 0, Date.now() - dlStartMs, ytMsg);
             if (isBilibiliUrl) {
-              this.pushActivity('warn', `yt-dlp falló en "${job.title}": probando motor directo.`);
-              await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
-              job.engineUsed = this.curlVersion ? 'turbo' : 'node_parallel';
+              try {
+                this.pushActivity('warn', `yt-dlp falló en "${job.title}": probando motor directo con sesión buvid3.`);
+                await this.downloadViaBilibiliDirect(job, safeCheck.url, targetPath, signal);
+                job.engineUsed = this.curlVersion ? 'turbo' : 'node_parallel';
+                this.bilibiliRateLimitHits = 0;
+              } catch (directErr) {
+                if (this.isAbortError(directErr) || signal.aborted) throw directErr;
+                const dCode = (directErr as { statusCode?: number }).statusCode;
+                const dMsg = directErr instanceof Error ? directErr.message : String(directErr);
+                const is412 = dCode === 412 || /HTTP 412|código -412|anti-bot/i.test(dMsg);
+                if (is412) {
+                  this.bilibiliRateLimitHits = Math.min(4, this.bilibiliRateLimitHits + 1);
+                  const coolMs = Math.min(180_000, 45_000 * this.bilibiliRateLimitHits);
+                  this.bilibiliRateLimitUntilMs = Date.now() + coolMs;
+                }
+                if (bilivaultConnector.hasCredentials() && Date.now() >= this.remoteAuthFailedUntil) {
+                  try {
+                    job.engineUsed = 'bilivault';
+                    this.pushActivity(
+                      'warn',
+                      `Bilibili rechazó descarga directa (${dCode || 'error'}) en "${job.title}": intentando conector remoto BiliVault.`,
+                    );
+                    await downloadRemoteBiliVault();
+                    return;
+                  } catch (remoteFallbackErr) {
+                    if (this.isAbortError(remoteFallbackErr) || signal.aborted) throw remoteFallbackErr;
+                    const rfMsg =
+                      remoteFallbackErr instanceof Error ? remoteFallbackErr.message : String(remoteFallbackErr);
+                    this.recordEngineOutcome('bilivault', false, 0, Date.now() - dlStartMs, rfMsg);
+                    if (/HTTP 40[13]/.test(rfMsg) || /Authentication required/i.test(rfMsg)) {
+                      this.remoteAuthFailedUntil = Date.now() + 10 * 60 * 1000;
+                    }
+                  }
+                }
+                throw directErr;
+              }
             } else {
               throw ytErr;
             }
           }
         } else if (isBilibiliUrl) {
-          const downloadRemoteBiliVault = () =>
-            bilivaultConnector.downloadMedia({
-              sourceUrl: safeCheck.url,
-              targetPath,
-              externalId: job.externalId,
-              signal,
-              onProgress: (pct, bytes, total) => {
-                const delta = Math.max(0, bytes - job.bytesDownloaded);
-                job.progressPct = pct;
-                if (bytes > 0) job.bytesDownloaded = bytes;
-                if (total > 0) job.totalBytes = total;
-                this.markJobProgress(job, delta, 'download');
-              },
-            });
-
           const downloadDirectWithFallback = async (remoteAlreadyTried: boolean): Promise<void> => {
             const directMode: ConcreteEngineMode = this.curlVersion ? 'turbo' : 'node_parallel';
             try {
@@ -2970,79 +3036,10 @@ export class PipelineWorker {
       Origin: 'https://www.bilibili.com',
       Referer: `https://www.bilibili.com/video/${bvid}/`,
     };
-    const apiHeaders: Record<string, string> = {
-      ...mediaHeaders,
-      Accept: 'application/json, text/plain, */*',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    };
 
-    const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, {
-      headers: apiHeaders,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    });
-    if (!viewRes.ok) {
-      const httpErr = new Error(`Bilibili /view respondió HTTP ${viewRes.status}.`) as Error & { statusCode?: number };
-      httpErr.statusCode = viewRes.status;
-      throw httpErr;
-    }
-    const viewData = (await viewRes.json()) as {
-      code?: number;
-      message?: string;
-      data?: { cid?: number; pages?: Array<{ page?: number; cid?: number }> };
-    };
-    if (viewData.code !== 0 || !viewData.data) {
-      const viewErr = new Error(
-        `No se pudo resolver el vídeo ${bvid}: ${viewData.message || `código ${viewData.code}`}.`,
-      ) as Error & { statusCode?: number };
-      if (viewData.code === -412) viewErr.statusCode = 412;
-      throw viewErr;
-    }
-
-    const pageEntry = viewData.data.pages?.find((p) => Number(p.page) === partNum);
-    const cid = pageEntry?.cid || viewData.data.cid;
-    if (!cid) {
-      throw new Error(`No se encontró CID para ${bvid} (parte ${partNum}).`);
-    }
-
-    const playUrl = new URL('https://api.bilibili.com/x/player/playurl');
-    playUrl.searchParams.set('bvid', bvid);
-    playUrl.searchParams.set('cid', String(cid));
-    playUrl.searchParams.set('qn', '80');
-    playUrl.searchParams.set('fnval', '1');
-    playUrl.searchParams.set('platform', 'html5');
-    playUrl.searchParams.set('high_quality', '1');
-
-    const playRes = await fetch(playUrl.toString(), {
-      headers: apiHeaders,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    });
-    if (!playRes.ok) {
-      const httpErr = new Error(`Bilibili /playurl respondió HTTP ${playRes.status}.`) as Error & {
-        statusCode?: number;
-      };
-      httpErr.statusCode = playRes.status;
-      throw httpErr;
-    }
-    const playData = (await playRes.json()) as {
-      code?: number;
-      message?: string;
-      data?: { durl?: Array<{ url?: string; backup_url?: string[]; size?: number }> };
-    };
-    if (playData.code !== 0 || !playData.data?.durl?.length) {
-      const isAntiBotCode = playData.code === -412;
-      const playErr = new Error(
-        isAntiBotCode
-          ? `Bilibili /playurl rechazado por anti-bot (HTTP 412 / código -412) para ${bvid}: ${playData.message || 'anti-bot'}.`
-          : `No hay stream MP4 público disponible para ${bvid}: ${playData.message || `código ${playData.code}`}.`,
-      ) as Error & { statusCode?: number };
-      if (isAntiBotCode) playErr.statusCode = 412;
-      throw playErr;
-    }
-
-    const first = playData.data.durl[0];
-    const baseCandidates = [first.url, ...(Array.isArray(first.backup_url) ? first.backup_url : [])].filter(
-      (u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u),
-    );
+    // Multi-tier anti-412 CID & playurl resolution (buvid3/buvid4 cookies + /pagelist + /wbi + HTML fallback)
+    const { cid } = await resolveBilibiliCid(bvid, partNum, signal);
+    const { urls: baseCandidates, size: expectedSize } = await resolveBilibiliPlayUrl(bvid, cid, signal);
     // Add verified alternate Bilibili mirror host for resilience when primary edge throttles
     const candidates: string[] = [...baseCandidates];
     for (const u of baseCandidates) {
@@ -3077,7 +3074,7 @@ export class PipelineWorker {
           targetPath,
           mediaHeaders,
           signal,
-          Number(first.size || 0),
+          expectedSize,
         );
         return;
       } catch (err) {
@@ -3123,8 +3120,16 @@ export class PipelineWorker {
         '--referer',
         'https://www.bilibili.com/',
         '--sleep-requests',
-        '1',
+        '2',
       );
+      try {
+        const cookieHeader = await getBilibiliCookieHeader(signal, false);
+        if (cookieHeader) {
+          args.push('--add-headers', `Cookie: ${cookieHeader}`);
+        }
+      } catch {
+        // proceed without cookie header if aborted/unavailable
+      }
     }
     args.push('--output', targetPath, '--', url);
 
@@ -3197,6 +3202,9 @@ export class PipelineWorker {
           return;
         }
         if (code !== 0) {
+          if (/412|precondition/i.test(stderr)) {
+            clearBilibiliCookieCache();
+          }
           const lastLine = stderr.trim().split(/\r?\n/).pop() || `yt-dlp salió con código ${code}.`;
           const err = new Error(lastLine) as Error & { statusCode?: number };
           const statusMatch = stderr.match(/HTTP Error (\d{3})/i);
