@@ -748,11 +748,23 @@ async function run() {
     } finally {
       fs.rmSync(tmpWake, { recursive: true, force: true });
     }
+
+    // 31. Fresh worker defaults automatically to yt-dlp + FFmpeg with 4 simultaneous downloads
+    const tmpDef = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-def-'));
+    try {
+      const defWorker = new PipelineWorker(path.join(tmpDef, 'dl'), path.join(tmpDef, 'state'));
+      const defSnap = defWorker.getSnapshot('u_def');
+      assert.equal(defSnap.engineMode, 'ytdlp', 'Default engineMode must be ytdlp');
+      assert.equal(defSnap.maxConcurrency, 4, 'Default maxConcurrency must be 4');
+      assert.equal(defSnap.adaptiveConcurrency, 4, 'Default effective concurrency must be 4');
+    } finally {
+      fs.rmSync(tmpDef, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (30/30).');
+  console.log('ALL PIPELINE TESTS PASSED (31/31).');
 }
 
 void run();

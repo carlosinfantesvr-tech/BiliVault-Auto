@@ -228,9 +228,9 @@ export class PipelineWorker {
   private bilibiliRateLimitUntilMs = 0;
   private bilibiliRateLimitHits = 0;
   private status: EngineStatus = 'idle';
-  private engineMode: DownloadEngineMode = 'auto';
-  private maxConcurrency = 1;
-  private userOverrodeConcurrency = false;
+  private engineMode: DownloadEngineMode = 'ytdlp';
+  private maxConcurrency = 4;
+  private userOverrodeConcurrency = true;
   private readonly maxUploadConcurrency = 2;
   private activeDownloads = 0;
   private activeUploads = 0;
@@ -526,16 +526,13 @@ export class PipelineWorker {
   }
 
   private effectiveDownloadConcurrency(): number {
-    const totalMemMb = getContainerMemoryTotalMb();
-    const cpuCount = getContainerCpuCount();
-    const isTinyContainer = totalMemMb <= 650 || cpuCount <= 1;
-    // Prevent 4 parallel yt-dlp processes from OOM-killing or triggering Bilibili HTTP 412 on 512MB/1CPU Render containers.
-    const hardCap = isTinyContainer ? (this.engineMode === 'ytdlp' ? 1 : 2) : 6;
-    if (this.userOverrodeConcurrency) return Math.max(1, Math.min(hardCap, this.maxConcurrency));
-    if (this.engineMode === 'auto') {
-      return Math.max(1, Math.min(hardCap, this.getAdaptiveConcurrency()));
+    if (this.userOverrodeConcurrency || this.engineMode === 'ytdlp') {
+      return Math.max(1, Math.min(6, this.maxConcurrency));
     }
-    return Math.max(1, Math.min(hardCap, this.maxConcurrency));
+    if (this.engineMode === 'auto') {
+      return Math.max(1, Math.min(4, this.getAdaptiveConcurrency()));
+    }
+    return Math.max(1, Math.min(6, this.maxConcurrency));
   }
 
   private recordEngineOutcome(
@@ -3411,11 +3408,17 @@ export class PipelineWorker {
       '--no-mtime',
       '--retries', '5',
       '--fragment-retries', '5',
+      '--concurrent-fragments', '1',
+      '--buffer-size', '16K',
       '--socket-timeout', '25',
       '--continue',
       '--merge-output-format', 'mp4',
       '--format', 'bv*[vcodec^=avc]+ba[acodec^=mp4a]/bv*+ba/b',
     ];
+    const ffmpegEnv = (process.env.FFMPEG || '').trim();
+    if (ffmpegEnv) {
+      args.push('--ffmpeg-location', ffmpegEnv);
+    }
     if (isBilibili) {
       args.push(
         '--user-agent',

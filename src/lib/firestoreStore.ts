@@ -50,7 +50,7 @@ export async function ensureVaultProfile(uid: string, displayName?: string | nul
       displayName: clampText(displayName || 'Operador', 120),
       driveRootFolderName: DEFAULT_ROOT_FOLDER,
       batchSize: 20,
-      maxConcurrency: 1,
+      maxConcurrency: 4,
       maxRetries: 5,
       engineStatus: 'idle',
       automationEnabled: false,
