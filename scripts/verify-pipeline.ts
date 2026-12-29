@@ -380,11 +380,194 @@ async function run() {
     } finally {
       fs.rmSync(tmpIso, { recursive: true, force: true });
     }
+
+    // 21. Engine penalty decay (> 15 min) recovers turbo/ytdlp instead of sticking on node_parallel
+    const tmpDecay = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-decay-'));
+    try {
+      const dWorker = new PipelineWorker(path.join(tmpDecay, 'dl'), path.join(tmpDecay, 'state'));
+      const dAny = dWorker as unknown as {
+        curlVersion: string | null;
+        ytdlpVersion: string | null;
+        engineMode: string;
+        engineStats: Record<string, { attempts: number; successes: number; failures: number; avgBytesPerSec: number; lastBytesPerSec: number; lastError: string | null; lastUsedAt: string | null }>;
+        resolvePreferredEngine: () => string;
+      };
+      dAny.engineMode = 'auto';
+      dAny.curlVersion = 'curl 7.88.1';
+      dAny.ytdlpVersion = '2026.12.12';
+      const oldTs = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+      dAny.engineStats.turbo = {
+        mode: 'turbo',
+        attempts: 10,
+        successes: 0,
+        failures: 10,
+        avgBytesPerSec: 0,
+        lastBytesPerSec: 0,
+        lastError: 'HTTP 412 anti-bot',
+        lastUsedAt: oldTs,
+      } as typeof dAny.engineStats.turbo;
+      dAny.engineStats.ytdlp = {
+        mode: 'ytdlp',
+        attempts: 6,
+        successes: 0,
+        failures: 6,
+        avgBytesPerSec: 0,
+        lastBytesPerSec: 0,
+        lastError: 'Watchdog timeout',
+        lastUsedAt: oldTs,
+      } as typeof dAny.engineStats.ytdlp;
+      const pickedAfterDecay = dAny.resolvePreferredEngine();
+      assert.equal(
+        pickedAfterDecay,
+        'turbo',
+        'Stale penalties older than 15 minutes must decay so turbo/ytdlp recover automatically',
+      );
+
+      // Fresh penalty MUST still steer away from broken turbo to healthy ytdlp
+      dAny.engineStats.turbo.lastUsedAt = new Date().toISOString();
+      dAny.engineStats.ytdlp.lastUsedAt = oldTs;
+      assert.equal(
+        dAny.resolvePreferredEngine(),
+        'ytdlp',
+        'Fresh penalty on turbo must fall over to yt-dlp rather than immediately stalling again',
+      );
+    } finally {
+      fs.rmSync(tmpDecay, { recursive: true, force: true });
+    }
+
+    // 22. Upload backpressure pauses new downloads when >= 5 files await Drive without token
+    const tmpBp = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-bp-'));
+    try {
+      const bpDl = path.join(tmpBp, 'dl');
+      const bpSt = path.join(tmpBp, 'state');
+      const bpWorker = new PipelineWorker(bpDl, bpSt);
+      fs.mkdirSync(bpDl, { recursive: true });
+      const savedEnv = {
+        cid: process.env.GOOGLE_CLIENT_ID,
+        csec: process.env.GOOGLE_CLIENT_SECRET,
+        rtok: process.env.GOOGLE_REFRESH_TOKEN,
+      };
+      delete process.env.GOOGLE_CLIENT_ID;
+      delete process.env.GOOGLE_CLIENT_SECRET;
+      delete process.env.GOOGLE_REFRESH_TOKEN;
+      try {
+        const bpAny = bpWorker as unknown as {
+          jobs: Map<string, {
+            ownerUid: string;
+            videoId: string;
+            externalId: string;
+            title: string;
+            sourceUrl: string;
+            category: string;
+            subcategory: string;
+            filename: string;
+            orderIndex: number;
+            rootFolderName: string;
+            status: string;
+            progressPct: number;
+            bytesDownloaded: number;
+            totalBytes: number;
+            tempFilePath?: string;
+            tempFileSizeBytes?: number;
+            retryCount: number;
+            retryPass: number;
+            maxRetries: number;
+            updatedAt: string;
+          }>;
+          status: string;
+          activeDownloads: number;
+          tick: () => Promise<void>;
+        };
+        const tempPaths: string[] = [];
+        for (let i = 1; i <= 5; i += 1) {
+          const fp = path.join(bpDl, `ready_${i}.mp4`);
+          fs.writeFileSync(fp, Buffer.alloc(1024 * 1024, i));
+          tempPaths.push(fp);
+          bpAny.jobs.set(`u_bp::ready_${i}`, {
+            ownerUid: 'u_bp',
+            videoId: `ready_${i}`,
+            externalId: `BVReady${i}`,
+            title: `Ready ${i}`,
+            sourceUrl: `https://www.bilibili.com/video/BVReady${i}/`,
+            category: 'Card Magic',
+            subcategory: '',
+            filename: `ready_${i}.mp4`,
+            orderIndex: i,
+            rootFolderName: 'Learn Some Magic',
+            status: 'UPLOAD_PENDING',
+            progressPct: 100,
+            bytesDownloaded: 1024 * 1024,
+            totalBytes: 1024 * 1024,
+            tempFilePath: fp,
+            tempFileSizeBytes: 1024 * 1024,
+            retryCount: 0,
+            retryPass: 0,
+            maxRetries: 5,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        bpAny.jobs.set('u_bp::pending_6', {
+          ownerUid: 'u_bp',
+          videoId: 'pending_6',
+          externalId: 'BVPending6',
+          title: 'Pending 6',
+          sourceUrl: 'https://www.bilibili.com/video/BVPending6/',
+          category: 'Card Magic',
+          subcategory: '',
+          filename: 'pending_6.mp4',
+          orderIndex: 6,
+          rootFolderName: 'Learn Some Magic',
+          status: 'PENDING',
+          progressPct: 0,
+          bytesDownloaded: 0,
+          totalBytes: 1024 * 1024,
+          retryCount: 0,
+          retryPass: 0,
+          maxRetries: 5,
+          updatedAt: new Date().toISOString(),
+        });
+        bpAny.status = 'running';
+        await bpAny.tick();
+        assert.equal(bpAny.activeDownloads, 0, 'Backpressure must pause new downloads when >= 5 videos await disconnected Drive');
+        assert.equal(bpAny.jobs.get('u_bp::pending_6')?.status, 'PENDING', 'Pending job must stay safely in queue');
+        for (const fp of tempPaths) {
+          assert.equal(fs.existsSync(fp), true, 'Backpressure must never delete already-downloaded files');
+        }
+        const bpSnap = bpWorker.getSnapshot('u_bp');
+        assert.ok(
+          bpSnap.statusHeadline?.includes('GB') && bpSnap.statusHeadline?.includes('pausa'),
+          'Headline must clearly state queued GB and paused new downloads',
+        );
+      } finally {
+        if (savedEnv.cid !== undefined) process.env.GOOGLE_CLIENT_ID = savedEnv.cid;
+        if (savedEnv.csec !== undefined) process.env.GOOGLE_CLIENT_SECRET = savedEnv.csec;
+        if (savedEnv.rtok !== undefined) process.env.GOOGLE_REFRESH_TOKEN = savedEnv.rtok;
+      }
+    } finally {
+      fs.rmSync(tmpBp, { recursive: true, force: true });
+    }
+
+    // 23. Safe Render adaptive concurrency cap (never 4 on Render host)
+    const tmpConc = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-conc-'));
+    const prevRender = process.env.RENDER;
+    try {
+      process.env.RENDER = 'true';
+      const cWorker = new PipelineWorker(path.join(tmpConc, 'dl'), path.join(tmpConc, 'state'));
+      const renderConc = cWorker.getAdaptiveConcurrency();
+      assert.ok(
+        Number.isInteger(renderConc) && renderConc >= 1 && renderConc <= 2,
+        `Render adaptive concurrency must stay between 1 and 2 (got ${renderConc})`,
+      );
+    } finally {
+      if (prevRender === undefined) delete process.env.RENDER;
+      else process.env.RENDER = prevRender;
+      fs.rmSync(tmpConc, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (20/20).');
+  console.log('ALL PIPELINE TESTS PASSED (23/23).');
 }
 
 void run();

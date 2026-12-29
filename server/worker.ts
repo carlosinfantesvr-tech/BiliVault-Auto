@@ -141,6 +141,62 @@ function createCircuitBreaker(): CircuitBreakerInternal {
   return { state: 'closed', failures: 0, trips: 0, openUntilMs: 0, lastError: null };
 }
 
+/**
+ * Reads container-level memory limit from cgroup v2/v1 so Node on Render does not
+ * mistake the shared host RAM (e.g. 32 GB) for the container's real quota.
+ */
+function getContainerMemoryTotalMb(): number {
+  const hostMb = Math.round(os.totalmem() / (1024 * 1024));
+  const candidates = [
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      if (!raw || raw === 'max') continue;
+      const bytes = Number(raw);
+      if (!Number.isFinite(bytes) || bytes <= 0 || bytes >= 1e15) continue;
+      const mb = Math.round(bytes / (1024 * 1024));
+      if (mb >= 128 && mb < hostMb) {
+        return mb;
+      }
+    } catch {
+      // ignore unreadable cgroup file
+    }
+  }
+  return hostMb;
+}
+
+/**
+ * Reads container-level CPU quota from cgroup v2 so adaptive concurrency stays
+ * within the container's real allocation instead of the host's physical cores.
+ */
+function getContainerCpuCount(): number {
+  const hostCpus = Math.max(1, os.cpus().length);
+  try {
+    const cpuMaxPath = '/sys/fs/cgroup/cpu.max';
+    if (fs.existsSync(cpuMaxPath)) {
+      const [quotaRaw, periodRaw] = fs.readFileSync(cpuMaxPath, 'utf8').trim().split(/\s+/);
+      if (quotaRaw && quotaRaw !== 'max') {
+        const quota = Number(quotaRaw);
+        const period = Number(periodRaw || '100000');
+        if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+          return Math.max(1, Math.min(hostCpus, Math.ceil(quota / period)));
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable cgroup file
+  }
+  return hostCpus;
+}
+
+const ENGINE_PENALTY_DECAY_MS = 15 * 60 * 1000;
+const DRIVE_OFFLINE_BACKPRESSURE_COUNT = 5;
+const DRIVE_SATURATED_BACKPRESSURE_COUNT = 12;
+
 export class PipelineWorker {
   private readonly downloadDir: string;
   private readonly stateFile: string;
@@ -183,6 +239,7 @@ export class PipelineWorker {
   private readonly driveBreaker: CircuitBreakerInternal = createCircuitBreaker();
   private driveQuota: DriveQuotaSnapshot | null = null;
   private lastQuotaCheckAtMs = 0;
+  private lastBackpressureLogAt = 0;
   private tickTimer: NodeJS.Timeout | null = null;
   private isTickRunning = false;
   private readonly workerId = `w_${process.pid}_${Math.random().toString(36).slice(2, 6)}`;
@@ -450,10 +507,11 @@ export class PipelineWorker {
   }
 
   getAdaptiveConcurrency(): number {
-    const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
-    const cpuCount = Math.max(1, os.cpus().length);
-    if (totalMemMb <= 650) return 1; // Render Free / ultra-small container
-    if (totalMemMb <= 1600 || cpuCount <= 1) return 2; // Render Starter / small container
+    const totalMemMb = getContainerMemoryTotalMb();
+    const cpuCount = getContainerCpuCount();
+    const isRender = Boolean(process.env.RENDER || process.env.RENDER_SERVICE_ID);
+    if (totalMemMb <= 650 || cpuCount <= 1) return 1; // Render Free / ultra-small container
+    if (totalMemMb <= 1600 || isRender) return 2; // Cap Render auto concurrency at 2 to prevent saturation
     return Math.min(4, cpuCount);
   }
 
@@ -512,17 +570,29 @@ export class PipelineWorker {
     }
 
     // Pick the engine with the best combined reliability + measured speed score.
+    // Penalties decay after 15 minutes so turbo / yt-dlp automatically get re-tested
+    // instead of remaining permanently stuck on node_parallel after a transient burst.
+    const nowMs = Date.now();
     let best: ConcreteEngineMode = available[0] || 'node_parallel';
     let bestScore = -Infinity;
     for (const mode of available) {
       const s = this.engineStats[mode];
       const basePriority =
         mode === 'turbo' ? 120 : mode === 'ytdlp' ? 110 : mode === 'node_parallel' ? 90 : 70;
-      const successRate = s.attempts > 0 ? s.successes / s.attempts : 0.7;
-      const speedBonus = s.avgBytesPerSec > 0 ? Math.min(80, s.avgBytesPerSec / (128 * 1024)) : 0;
+      const lastUsedMs = s.lastUsedAt ? Date.parse(s.lastUsedAt) : 0;
+      const isPenaltyFresh = lastUsedMs > 0 && nowMs - lastUsedMs < ENGINE_PENALTY_DECAY_MS;
+      const successRate =
+        s.attempts > 0 && isPenaltyFresh ? s.successes / s.attempts : 0.7;
+      const speedBonus = s.avgBytesPerSec > 0 && isPenaltyFresh ? Math.min(80, s.avgBytesPerSec / (128 * 1024)) : 0;
       const antiBotPenalty =
-        s.lastError && /412|403|429|anti-bot/i.test(s.lastError) && s.failures > s.successes ? -60 : 0;
-      const failurePenalty = s.failures > s.successes + 2 ? -45 : 0;
+        isPenaltyFresh &&
+        s.lastError &&
+        /412|403|429|anti-bot/i.test(s.lastError) &&
+        s.failures > s.successes
+          ? -60
+          : 0;
+      const failurePenalty =
+        isPenaltyFresh && s.failures > s.successes + 2 ? -45 : 0;
       const score = basePriority * successRate + speedBonus + antiBotPenalty + failurePenalty;
       if (score > bestScore) {
         bestScore = score;
@@ -807,8 +877,8 @@ export class PipelineWorker {
       maxConcurrency: this.maxConcurrency,
       adaptiveConcurrency: this.effectiveDownloadConcurrency(),
       ramUsageMb: Math.round(mem.rss / (1024 * 1024)),
-      ramTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
-      cpuCount: Math.max(1, os.cpus().length),
+      ramTotalMb: getContainerMemoryTotalMb(),
+      cpuCount: getContainerCpuCount(),
       toolsProbed: this.toolsProbed,
       downloadDir: this.downloadDir,
       diskUsedBytes: getDirectorySizeBytes(this.downloadDir),
@@ -1506,7 +1576,14 @@ export class PipelineWorker {
     } else if (this.activeUploads > 0) {
       statusHeadline = `Subiendo ${this.activeUploads} ${this.activeUploads === 1 ? 'vídeo' : 'vídeos'} a Google Drive.`;
     } else if (waitingUploadCount > 0 && !this.driveTokensByUser.has(ownerUid) && !hasOfflineDriveCredentials()) {
-      statusHeadline = `Hay ${waitingUploadCount} vídeo(s) descargados esperando conexión con Google Drive.`;
+      const waitingBytes = userJobs
+        .filter((j) => j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED')
+        .reduce((sum, j) => sum + Number(j.tempFileSizeBytes || j.bytesDownloaded || j.totalBytes || 0), 0);
+      const waitingGbText = waitingBytes > 0 ? ` (${(waitingBytes / (1024 ** 3)).toFixed(2)} GB)` : '';
+      statusHeadline =
+        waitingUploadCount >= DRIVE_OFFLINE_BACKPRESSURE_COUNT
+          ? `Hay ${waitingUploadCount} vídeo(s)${waitingGbText} descargados esperando conexión con Google Drive. Nuevas descargas en pausa para proteger el disco.`
+          : `Hay ${waitingUploadCount} vídeo(s)${waitingGbText} descargados esperando conexión con Google Drive.`;
     } else if (retryingCount > 0 && this.status === 'running') {
       statusHeadline = `Recuperando ${retryingCount} ${retryingCount === 1 ? 'vídeo' : 'vídeos'} con reintento automático.`;
     } else if (unfinishedCount === 0 && completedCount > 0) {
@@ -1555,8 +1632,8 @@ export class PipelineWorker {
       registeredSourcesCount: this.registeredSources.size,
       isTickActive: this.isTickRunning,
       ramUsageMb: Math.round(mem.rss / (1024 * 1024)),
-      ramTotalMb: Math.round(os.totalmem() / (1024 * 1024)),
-      cpuCount: Math.max(1, os.cpus().length),
+      ramTotalMb: getContainerMemoryTotalMb(),
+      cpuCount: getContainerCpuCount(),
       engineStats: CONCRETE_ENGINES.map((m) => this.engineStats[m]),
       circuitBreakers: {
         source: sourceCb,
@@ -1824,7 +1901,23 @@ export class PipelineWorker {
 
       // Phase 2: Start downloads for PENDING or due RETRY_PENDING jobs (prioritize new PENDING before retries)
       if (this.canUseBreaker(this.sourceBreaker)) {
-        const dlLimit = this.effectiveDownloadConcurrency();
+        // Compute upload-queue backpressure per owner so downloaded files never fill Render's disk
+        // while Google Drive is disconnected or uploads lag behind.
+        const waitingByOwner = new Map<string, { count: number; bytes: number }>();
+        let totalWaitingUploads = 0;
+        for (const j of candidates) {
+          if (j.status === 'UPLOAD_PENDING' || j.status === 'DOWNLOADED') {
+            totalWaitingUploads += 1;
+            const prev = waitingByOwner.get(j.ownerUid) || { count: 0, bytes: 0 };
+            prev.count += 1;
+            prev.bytes += Number(j.tempFileSizeBytes || j.bytesDownloaded || j.totalBytes || 0);
+            waitingByOwner.set(j.ownerUid, prev);
+          }
+        }
+        const baseDlLimit = this.effectiveDownloadConcurrency();
+        const dlLimit =
+          totalWaitingUploads >= DRIVE_SATURATED_BACKPRESSURE_COUNT ? 1 : baseDlLimit;
+        const offlineDriveReady = hasOfflineDriveCredentials();
         const downloadCandidates = [
           ...candidates.filter((j) => j.status === 'PENDING'),
           ...candidates.filter((j) => j.status === 'RETRY_PENDING' && (!j.nextRetryAt || j.nextRetryAt <= now)),
@@ -1832,6 +1925,19 @@ export class PipelineWorker {
         for (const job of downloadCandidates) {
           if (this.activeDownloads >= dlLimit) break;
           if (job.lockedBy) continue;
+          const ownerWaiting = waitingByOwner.get(job.ownerUid);
+          const ownerDriveConnected = offlineDriveReady || this.driveTokensByUser.has(job.ownerUid);
+          if (ownerWaiting && ownerWaiting.count >= DRIVE_OFFLINE_BACKPRESSURE_COUNT && !ownerDriveConnected) {
+            if (now - this.lastBackpressureLogAt > 5 * 60_000) {
+              this.lastBackpressureLogAt = now;
+              const gbText = (ownerWaiting.bytes / (1024 ** 3)).toFixed(2);
+              this.pushActivity(
+                'warn',
+                `Backpressure activo: ${ownerWaiting.count} vídeos (${gbText} GB) en disco esperando conexión con Google Drive. Se pausan nuevas descargas hasta reconectar Drive (ningún archivo se ha borrado).`,
+              );
+            }
+            continue;
+          }
           const extKey = this.externalKey(job.ownerUid, job.externalId);
           if (this.activeExternalIds.has(extKey)) continue;
 
@@ -2001,22 +2107,28 @@ export class PipelineWorker {
               const statusCode = (directErr as { statusCode?: number }).statusCode;
               const directMsg = directErr instanceof Error ? directErr.message : String(directErr);
               this.recordEngineOutcome(directMode, false, 0, Date.now() - dlStartMs, directMsg);
-              const isAntiBotBlock =
+              const shouldFallbackEngine =
                 statusCode === 412 ||
                 statusCode === 403 ||
                 statusCode === 429 ||
-                /HTTP (?:403|412|429)|código -412/i.test(directMsg);
+                /HTTP (?:403|412|429)|código -412|Watchdog|bloqueada|sin progreso|timeout|timed out|incomplet|ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|curl/i.test(
+                  directMsg,
+                );
 
-              if (!isAntiBotBlock) throw directErr;
+              if (!shouldFallbackEngine) throw directErr;
 
               let fallbackErr: unknown = directErr;
 
               if (this.ytdlpVersion) {
                 try {
                   job.engineUsed = 'ytdlp';
+                  const reasonLabel =
+                    statusCode === 412 || statusCode === 403 || statusCode === 429
+                      ? `HTTP ${statusCode}`
+                      : 'bloqueo/timeout';
                   this.pushActivity(
                     'warn',
-                    `Bilibili devolvió ${statusCode || 'bloqueo anti-bot'} en "${job.title}": cambiando automáticamente a yt-dlp.`,
+                    `Motor directo falló (${reasonLabel}) en "${job.title}": cambiando automáticamente a yt-dlp.`,
                   );
                   await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
                   return;
@@ -2547,7 +2659,7 @@ export class PipelineWorker {
     const partialPath = `${targetPath}.part`;
     const metaPath = `${targetPath}.part.meta`;
     const chunkSize = 1 * 1024 * 1024; // 1 MiB (benchmarked ~8.9 MB/s vs 0.8 MB/s single stream on Bilibili Akamai CDN)
-    const parallelWorkers = 8;
+    const parallelWorkers = this.activeDownloads > 1 ? 4 : 8;
 
     // Probe Range support and exact total file size
     let totalBytes = expectedSize;
