@@ -760,11 +760,132 @@ async function run() {
     } finally {
       fs.rmSync(tmpDef, { recursive: true, force: true });
     }
+
+    // 32. Orphan finished MP4 recovery promotes directly to UPLOAD_PENDING without re-download
+    const tmpOrph = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-orph-'));
+    try {
+      const dlDir = path.join(tmpOrph, 'dl');
+      const orphWorker = new PipelineWorker(dlDir, path.join(tmpOrph, 'state'));
+      const fname = '001 - Orphan Test [BV1Orph].mp4';
+      orphWorker.enqueueJobs(
+        'u_orph',
+        [
+          {
+            videoId: 'vid_orph',
+            externalId: 'BV1Orph',
+            title: 'Orphan Test',
+            sourceUrl: 'https://www.bilibili.com/video/BV1Orph/',
+            category: 'Card Magic',
+            subcategory: '',
+            filename: fname,
+            orderIndex: 1,
+          },
+        ],
+        { autoStart: false },
+      );
+      // Simulate completed download left on disk (e.g. after restart or interrupted fallback)
+      const buf = Buffer.alloc(128 * 1024, 0x55);
+      fs.writeFileSync(path.join(dlDir, fname), buf);
+      const promoted = orphWorker.recoverOrphanLocalFiles('u_orph');
+      assert.equal(promoted, 1, 'Orphan completed MP4 must be promoted to UPLOAD_PENDING');
+      const oSnap = orphWorker.getSnapshot('u_orph');
+      const oJob = oSnap.jobs.find((j) => j.videoId === 'vid_orph');
+      assert.equal(oJob?.status, 'UPLOAD_PENDING');
+      assert.equal(oJob?.progressPct, 100);
+      assert.equal(oJob?.totalBytes, buf.length);
+      assert.equal(oJob?.tempFileReady, true);
+    } finally {
+      fs.rmSync(tmpOrph, { recursive: true, force: true });
+    }
+
+    // 33. Re-enqueueing a RETRY_PENDING job must NOT regress progressPct or reset retryCount
+    const tmpReg = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-reg-'));
+    try {
+      const regWorker = new PipelineWorker(path.join(tmpReg, 'dl'), path.join(tmpReg, 'state'));
+      regWorker.enqueueJobs(
+        'u_reg',
+        [
+          {
+            videoId: 'vid_reg',
+            externalId: 'BV1Reg',
+            title: 'Progress Video',
+            sourceUrl: 'https://www.bilibili.com/video/BV1Reg/',
+            category: 'Card Magic',
+            subcategory: '',
+            orderIndex: 1,
+          },
+        ],
+        { autoStart: false },
+      );
+      const regAny = regWorker as unknown as {
+        jobs: Map<string, { status: string; progressPct: number; bytesDownloaded: number; totalBytes: number; retryCount: number; retryPass: number }>;
+      };
+      const existing = regAny.jobs.get('u_reg::vid_reg')!;
+      existing.status = 'RETRY_PENDING';
+      existing.progressPct = 47;
+      existing.bytesDownloaded = 25_000_000;
+      existing.totalBytes = 53_000_000;
+      existing.retryCount = 2;
+      existing.retryPass = 1;
+
+      regWorker.enqueueJobs(
+        'u_reg',
+        [
+          {
+            videoId: 'vid_reg',
+            externalId: 'BV1Reg',
+            title: 'Progress Video',
+            sourceUrl: 'https://www.bilibili.com/video/BV1Reg/',
+            category: 'Card Magic',
+            subcategory: '',
+            orderIndex: 1,
+          },
+        ],
+        { autoStart: false },
+      );
+      assert.equal(regAny.jobs.get('u_reg::vid_reg')!.status, 'RETRY_PENDING');
+      assert.equal(regAny.jobs.get('u_reg::vid_reg')!.progressPct, 47, 'Progress MUST NOT regress to 0%');
+      assert.equal(regAny.jobs.get('u_reg::vid_reg')!.retryCount, 2, 'retryCount must be preserved');
+    } finally {
+      fs.rmSync(tmpReg, { recursive: true, force: true });
+    }
+
+    // 34. yt-dlp stall cleanup removes temp fragments ONLY for the stalled video & tracks real bytes
+    const tmpYt = fs.mkdtempSync(path.join(os.tmpdir(), 'bva-yt-'));
+    try {
+      const dlDir = path.join(tmpYt, 'dl');
+      const ytWorker = new PipelineWorker(dlDir, path.join(tmpYt, 'state'));
+      const stalledName = '002 - Stalled Video [BV1Stall].mp4';
+      const safeName = '003 - Safe Completed [BV1Safe].mp4';
+      const safePath = path.join(dlDir, safeName);
+      fs.writeFileSync(safePath, Buffer.alloc(1024, 1));
+      fs.writeFileSync(path.join(dlDir, `${stalledName}.part`), Buffer.alloc(2048, 2));
+      fs.writeFileSync(path.join(dlDir, `${stalledName}.ytdl`), '{}');
+      fs.writeFileSync(path.join(dlDir, '002 - Stalled Video [BV1Stall].f30064.mp4'), Buffer.alloc(4096, 3));
+      fs.writeFileSync(path.join(dlDir, '002 - Stalled Video [BV1Stall].f30280.m4a.part'), Buffer.alloc(1024, 4));
+
+      const ytAny = ytWorker as unknown as {
+        getYtDlpAssociatedBytes: (targetPath: string) => number;
+        parseHumanBytes: (v: string, u: string) => number;
+        clearStallArtifacts: (job: { filename: string; bytesDownloaded: number; progressPct: number }) => void;
+      };
+      const associatedBytes = ytAny.getYtDlpAssociatedBytes(path.join(dlDir, stalledName));
+      assert.equal(associatedBytes, 2048 + 4096 + 1024, 'Must sum all real yt-dlp fragment bytes on disk');
+      assert.equal(ytAny.parseHumanBytes('10', 'MiB'), 10 * 1024 * 1024);
+
+      ytAny.clearStallArtifacts({ filename: stalledName, bytesDownloaded: associatedBytes, progressPct: 50 });
+      assert.equal(fs.existsSync(path.join(dlDir, `${stalledName}.part`)), false);
+      assert.equal(fs.existsSync(path.join(dlDir, `${stalledName}.ytdl`)), false);
+      assert.equal(fs.existsSync(path.join(dlDir, '002 - Stalled Video [BV1Stall].f30064.mp4')), false);
+      assert.equal(fs.existsSync(safePath), true, 'Must NEVER delete another completed video file');
+    } finally {
+      fs.rmSync(tmpYt, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(tmpAuto, { recursive: true, force: true });
   }
 
-  console.log('ALL PIPELINE TESTS PASSED (31/31).');
+  console.log('ALL PIPELINE TESTS PASSED (34/34).');
 }
 
 void run();

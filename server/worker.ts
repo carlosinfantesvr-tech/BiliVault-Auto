@@ -317,15 +317,129 @@ export class PipelineWorker {
   private clearStallArtifacts(job: WorkerJobRecord): void {
     const targetPath = resolveSafeChildPath(this.downloadDir, job.filename);
     if (!targetPath) return;
-    for (const candidate of [`${targetPath}.part`, `${targetPath}.part.meta`]) {
+    const baseName = path.basename(targetPath);
+    const stem = baseName.replace(/\.mp4$/i, '');
+    for (const candidate of [`${targetPath}.part`, `${targetPath}.part.meta`, `${targetPath}.ytdl`, `${targetPath}.temp.mp4`]) {
       try {
         if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
       } catch {
         // best effort cleanup
       }
     }
+    try {
+      const entries = fs.readdirSync(this.downloadDir);
+      for (const name of entries) {
+        if (
+          name.startsWith(`${baseName}.part`) ||
+          name.startsWith(`${baseName}.ytdl`) ||
+          (stem.length >= 8 &&
+            name.startsWith(`${stem}.`) &&
+            name !== baseName &&
+            /\.(?:f\d+|part|ytdl|temp|aria2)(?:[.-]|$)/i.test(name.slice(stem.length)))
+        ) {
+          try {
+            fs.unlinkSync(path.join(this.downloadDir, name));
+          } catch {
+            // ignore transient file
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable downloadDir
+    }
     job.bytesDownloaded = 0;
     job.progressPct = 0;
+  }
+
+  /**
+   * Non-destructively scans downloadDir for finished MP4 files belonging to unfinished jobs
+   * (e.g. left on disk after a restart or interrupted fallback) and promotes them directly to
+   * UPLOAD_PENDING so they are uploaded to Drive instead of re-downloaded or wasted.
+   */
+  public recoverOrphanLocalFiles(ownerUid?: string): number {
+    let recovered = 0;
+    const now = new Date().toISOString();
+    for (const job of this.jobs.values()) {
+      if (ownerUid && job.ownerUid !== ownerUid) continue;
+      if (job.lockedBy || job.status === 'VERIFIED' || job.driveFileId) continue;
+      if (job.status === 'UPLOAD_PENDING' && job.tempFilePath && fs.existsSync(job.tempFilePath)) continue;
+      const targetPath = resolveSafeChildPath(this.downloadDir, job.filename);
+      if (!targetPath) continue;
+      try {
+        if (!fs.existsSync(targetPath)) continue;
+        const stat = fs.statSync(targetPath);
+        if (!stat.isFile() || stat.size < 64 * 1024) continue;
+        job.tempFilePath = targetPath;
+        job.tempFileSizeBytes = stat.size;
+        job.bytesDownloaded = stat.size;
+        job.totalBytes = stat.size;
+        job.progressPct = 100;
+        job.downloadedAt = job.downloadedAt || now;
+        job.status = 'UPLOAD_PENDING';
+        job.error = undefined;
+        job.errorPhase = undefined;
+        job.nextRetryAt = undefined;
+        job.updatedAt = now;
+        recovered += 1;
+      } catch {
+        // ignore transient file
+      }
+    }
+    if (recovered > 0) {
+      this.pushActivity(
+        'info',
+        `Recuperados ${recovered} archivo(s) MP4 ya descargados en disco directamente a la cola de subida a Drive.`,
+      );
+      this.persistState(true);
+    }
+    return recovered;
+  }
+
+  private getYtDlpAssociatedBytes(targetPath: string): number {
+    const baseName = path.basename(targetPath);
+    const stem = baseName.replace(/\.mp4$/i, '');
+    let total = 0;
+    try {
+      const entries = fs.readdirSync(this.downloadDir);
+      for (const name of entries) {
+        if (
+          name === baseName ||
+          name.startsWith(`${baseName}.part`) ||
+          name === `${baseName}.temp.mp4` ||
+          (stem.length >= 8 &&
+            name.startsWith(`${stem}.`) &&
+            !name.endsWith('.meta') &&
+            !name.endsWith('.ytdl'))
+        ) {
+          try {
+            const st = fs.statSync(path.join(this.downloadDir, name));
+            if (st.isFile()) total += st.size;
+          } catch {
+            // ignore transient file
+          }
+        }
+      }
+    } catch {
+      return 0;
+    }
+    return total;
+  }
+
+  private parseHumanBytes(rawValue: string, rawUnit: string): number {
+    const value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) return 0;
+    const unit = rawUnit.toLowerCase();
+    const mult =
+      unit === 'kib' ? 1024 :
+      unit === 'mib' ? 1024 ** 2 :
+      unit === 'gib' ? 1024 ** 3 :
+      unit === 'tib' ? 1024 ** 4 :
+      unit === 'kb' ? 1000 :
+      unit === 'mb' ? 1000 ** 2 :
+      unit === 'gb' ? 1000 ** 3 :
+      unit === 'tb' ? 1000 ** 4 :
+      1;
+    return Math.round(value * mult);
   }
 
   private sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
@@ -720,6 +834,11 @@ export class PipelineWorker {
         this.jobs.set(this.jobKey(job.ownerUid, job.videoId), job);
       }
 
+      // Recover any complete local MP4 files left on disk before deciding whether queue has work.
+      if (this.recoverOrphanLocalFiles() > 0) {
+        hasRecoverableWork = true;
+      }
+
       // Autonomous restart recovery: resume automatically if automation is enabled or queue was running.
       if ((this.automationEnabled || parsed.status === 'running') && hasRecoverableWork) {
         this.status = 'running';
@@ -1108,6 +1227,9 @@ export class PipelineWorker {
       this.pauseAbortController = new AbortController();
     }
 
+    // Recover any complete MP4 files already sitting in downloadDir straight into UPLOAD_PENDING.
+    this.recoverOrphanLocalFiles(ownerUid);
+
     // Check Drive readiness honestly without failing the start sequence if offline creds aren't set yet.
     const resolvedDriveToken = await this.resolveDriveToken(ownerUid);
     const driveConnected = Boolean(resolvedDriveToken);
@@ -1213,12 +1335,14 @@ export class PipelineWorker {
       if (job.status === 'RETRY_PENDING' && (!job.nextRetryAt || job.nextRetryAt <= now)) {
         job.nextRetryAt = undefined;
         retried += 1;
-      } else if (job.status === 'FAILED_FINAL' && classifyPipelineError(job.error || '') !== 'permanent' && job.retryPass < 3) {
+      } else if (job.status === 'FAILED_FINAL' && classifyPipelineError(job.error || '') !== 'permanent') {
         job.status = job.driveFileId
           ? 'UPLOADED'
           : job.tempFilePath && fs.existsSync(job.tempFilePath)
             ? 'UPLOAD_PENDING'
             : 'PENDING';
+        job.retryPass = Math.min(job.retryPass || 0, 1);
+        job.retryCount = job.retryCount >= job.maxRetries ? Math.max(0, job.maxRetries - 1) : job.retryCount;
         job.nextRetryAt = undefined;
         job.error = undefined;
         job.errorPhase = undefined;
@@ -1462,6 +1586,18 @@ export class PipelineWorker {
       }
 
       const hasLocalReady = Boolean(existing?.tempFilePath && fs.existsSync(existing.tempFilePath));
+      const preservedStatus: VideoStatus = existing?.driveFileId
+        ? 'UPLOADED'
+        : hasLocalReady
+          ? 'UPLOAD_PENDING'
+          : existing?.status === 'RETRY_PENDING'
+            ? 'RETRY_PENDING'
+            : item.status || 'PENDING';
+      const preservedProgress = existing?.driveFileId || hasLocalReady
+        ? 100
+        : existing && existing.bytesDownloaded > 0 && existing.progressPct > 0
+          ? Math.min(99, existing.progressPct)
+          : 0;
       const record: WorkerJobRecord = {
         ownerUid,
         videoId: item.videoId,
@@ -1474,19 +1610,24 @@ export class PipelineWorker {
         orderIndex: item.orderIndex,
         rootFolderName: item.rootFolderName || DEFAULT_ROOT_FOLDER,
         rootFolderId: item.rootFolderId,
-        status: existing?.driveFileId ? 'UPLOADED' : hasLocalReady ? 'UPLOAD_PENDING' : item.status || 'PENDING',
-        progressPct: existing?.driveFileId || hasLocalReady ? 100 : 0,
+        status: preservedStatus,
+        progressPct: preservedProgress,
         bytesDownloaded: existing?.bytesDownloaded || 0,
+        bytesUploaded: existing?.bytesUploaded || 0,
         totalBytes: existing?.totalBytes || 0,
-        retryCount: 0,
-        retryPass: 0,
+        retryCount: existing?.status === 'RETRY_PENDING' ? existing.retryCount : 0,
+        retryPass: existing?.status === 'RETRY_PENDING' ? existing.retryPass : 0,
+        nextRetryAt: existing?.status === 'RETRY_PENDING' ? existing.nextRetryAt : undefined,
         maxRetries: Math.max(1, Math.min(8, item.maxRetries || 5)),
         tempFilePath: existing?.tempFilePath,
+        tempFileSizeBytes: existing?.tempFileSizeBytes,
         driveFileId: existing?.driveFileId,
         driveFolderId: existing?.driveFolderId,
         driveFolderPath: existing?.driveFolderPath,
         driveWebViewLink: existing?.driveWebViewLink,
         verifiedAt: existing?.verifiedAt,
+        error: existing?.status === 'RETRY_PENDING' ? existing.error : undefined,
+        errorPhase: existing?.status === 'RETRY_PENDING' ? existing.errorPhase : undefined,
         updatedAt: now,
       };
       this.jobs.set(key, record);
@@ -1990,12 +2131,13 @@ export class PipelineWorker {
       return;
     }
 
-    if (phase === 'download' && (kind === 'temporary' || kind === 'stalled')) {
+    const activeBandwidthFlowing = this.computeBytesPerSecond() >= 1024;
+    if (phase === 'download' && (kind === 'temporary' || (kind === 'stalled' && !activeBandwidthFlowing))) {
       this.recordBreakerFailure(this.sourceBreaker, 'fuente', cleanErr, {
         videoKey: key,
         failedVideoMap: this.sourceFailedVideos,
       });
-    } else if (phase === 'upload' && (kind === 'temporary' || kind === 'stalled')) {
+    } else if (phase === 'upload' && (kind === 'temporary' || (kind === 'stalled' && !activeBandwidthFlowing))) {
       this.recordBreakerFailure(this.driveBreaker, 'Google Drive', cleanErr, {
         videoKey: key,
         failedVideoMap: this.driveFailedVideos,
@@ -2171,6 +2313,16 @@ export class PipelineWorker {
 
       // Phase 1: Upload ready local files (or verify already-uploaded driveFileId) to Google Drive in parallel
       if (this.canUseBreaker(this.driveBreaker)) {
+        const tokenCacheByOwner = new Map<string, string | null>();
+        const resolveTokenBounded = async (ownerUid: string): Promise<string | null> => {
+          if (tokenCacheByOwner.has(ownerUid)) return tokenCacheByOwner.get(ownerUid) ?? null;
+          const token = await Promise.race<string | null>([
+            this.resolveDriveToken(ownerUid),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 8_000)),
+          ]);
+          tokenCacheByOwner.set(ownerUid, token);
+          return token;
+        };
         for (const job of candidates) {
           if (this.activeUploads >= Math.max(this.maxUploadConcurrency, this.maxConcurrency)) break;
           if (job.lockedBy) continue;
@@ -2178,7 +2330,7 @@ export class PipelineWorker {
           if (this.activeExternalIds.has(extKey)) continue;
 
           if (job.status === 'UPLOAD_PENDING' || job.status === 'DOWNLOADED' || job.status === 'UPLOADED') {
-            const token = await this.resolveDriveToken(job.ownerUid);
+            const token = await resolveTokenBounded(job.ownerUid);
             if (!token) continue;
             if (!job.driveFileId && (!job.tempFilePath || !fs.existsSync(job.tempFilePath))) {
               job.status = 'PENDING';
@@ -2223,8 +2375,24 @@ export class PipelineWorker {
           }
         }
         const baseDlLimit = this.effectiveDownloadConcurrency();
+        const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+        const totalMemMb = getContainerMemoryTotalMb();
+        const freeDiskBytes = getDiskFreeBytes(this.downloadDir);
+        const memoryTight = totalMemMb <= 700 && rssMb >= Math.round(totalMemMb * 0.72);
+        const diskTight = freeDiskBytes !== null && freeDiskBytes < 250 * 1024 * 1024;
         const dlLimit =
-          totalWaitingUploads >= DRIVE_SATURATED_BACKPRESSURE_COUNT ? 1 : baseDlLimit;
+          totalWaitingUploads >= DRIVE_SATURATED_BACKPRESSURE_COUNT || memoryTight || diskTight
+            ? 1
+            : baseDlLimit;
+        if ((memoryTight || diskTight) && now - this.lastBackpressureLogAt > 3 * 60_000) {
+          this.lastBackpressureLogAt = now;
+          this.pushActivity(
+            'warn',
+            memoryTight
+              ? `Memoria alta (${rssMb}/${totalMemMb} MB): limitando temporalmente nuevas descargas a 1 simultánea para evitar reinicios OOM.`
+              : `Espacio temporal bajo (<250 MB libres): limitando temporalmente nuevas descargas a 1 simultánea.`,
+          );
+        }
         const offlineDriveReady = hasOfflineDriveCredentials();
         const downloadCandidates = [
           ...candidates.filter((j) => j.status === 'PENDING' || j.status === 'CLASSIFIED'),
@@ -2402,17 +2570,16 @@ export class PipelineWorker {
               `Bilibili en enfriamiento anti-412: usando conector remoto BiliVault para "${job.title}".`,
             );
             await downloadRemoteBiliVault();
-            return;
+            // Do NOT return early — fall through so statSync transitions job to UPLOAD_PENDING!
+          } else {
+            const waitSec = Math.max(10, Math.ceil((this.bilibiliRateLimitUntilMs - Date.now()) / 1000));
+            const coolErr = new Error(
+              `Bilibili HTTP 412: enfriamiento anti-bot activo (${waitSec}s restantes).`,
+            ) as Error & { statusCode?: number };
+            coolErr.statusCode = 412;
+            throw coolErr;
           }
-          const waitSec = Math.max(10, Math.ceil((this.bilibiliRateLimitUntilMs - Date.now()) / 1000));
-          const coolErr = new Error(
-            `Bilibili HTTP 412: enfriamiento anti-bot activo (${waitSec}s restantes).`,
-          ) as Error & { statusCode?: number };
-          coolErr.statusCode = 412;
-          throw coolErr;
-        }
-
-        if (useYtDlp) {
+        } else if (useYtDlp) {
           try {
             await this.downloadViaYtDlp(job, safeCheck.url, targetPath, signal);
             this.bilibiliRateLimitHits = 0;
@@ -2437,6 +2604,7 @@ export class PipelineWorker {
                   const coolMs = Math.min(180_000, 45_000 * this.bilibiliRateLimitHits);
                   this.bilibiliRateLimitUntilMs = Date.now() + coolMs;
                 }
+                let recoveredViaRemote = false;
                 if (bilivaultConnector.hasCredentials() && Date.now() >= this.remoteAuthFailedUntil) {
                   try {
                     job.engineUsed = 'bilivault';
@@ -2445,7 +2613,7 @@ export class PipelineWorker {
                       `Bilibili rechazó descarga directa (${dCode || 'error'}) en "${job.title}": intentando conector remoto BiliVault.`,
                     );
                     await downloadRemoteBiliVault();
-                    return;
+                    recoveredViaRemote = true;
                   } catch (remoteFallbackErr) {
                     if (this.isAbortError(remoteFallbackErr) || signal.aborted) throw remoteFallbackErr;
                     const rfMsg =
@@ -2456,7 +2624,7 @@ export class PipelineWorker {
                     }
                   }
                 }
-                throw directErr;
+                if (!recoveredViaRemote) throw directErr;
               }
             } else {
               throw ytErr;
@@ -3443,8 +3611,10 @@ export class PipelineWorker {
       let stderr = '';
       let settled = false;
       let lastPct = -1;
+      let lastDiskBytes = this.getYtDlpAssociatedBytes(targetPath);
       const child = spawn(ytdlpBin, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
       let stallTimer: NodeJS.Timeout | null = null;
+      let diskPollTimer: NodeJS.Timeout | null = null;
       let timer: NodeJS.Timeout | null = null;
 
       const finish = (err?: Error) => {
@@ -3452,6 +3622,7 @@ export class PipelineWorker {
         settled = true;
         if (timer) clearTimeout(timer);
         if (stallTimer) clearTimeout(stallTimer);
+        if (diskPollTimer) clearInterval(diskPollTimer);
         signal?.removeEventListener('abort', onAbort);
         if (err) reject(err);
         else resolve();
@@ -3462,7 +3633,6 @@ export class PipelineWorker {
         stallTimer = setTimeout(() => {
           const stallErr = new Error('Watchdog: yt-dlp sin progreso durante demasiado tiempo.');
           this.killChildProcessHard(child, () => finish(stallErr));
-          finish(stallErr);
         }, this.watchdogTimeoutMs);
       };
 
@@ -3474,26 +3644,60 @@ export class PipelineWorker {
       signal?.addEventListener('abort', onAbort, { once: true });
       resetStall();
 
+      // Poll real bytes written to disk every 2s so yt-dlp feeds real speed/bytesDownloaded
+      // and NEVER gets falsely killed by the watchdog during slow/large files.
+      diskPollTimer = setInterval(() => {
+        if (settled) return;
+        const currentBytes = this.getYtDlpAssociatedBytes(targetPath);
+        if (currentBytes > lastDiskBytes) {
+          const delta = currentBytes - lastDiskBytes;
+          lastDiskBytes = currentBytes;
+          job.bytesDownloaded = currentBytes;
+          if (job.totalBytes > 0) {
+            job.progressPct = Math.max(
+              job.progressPct,
+              Math.min(99, Math.round((currentBytes / job.totalBytes) * 100)),
+            );
+          }
+          resetStall();
+          this.markJobProgress(job, delta, 'download');
+        }
+      }, 2_000);
+
       timer = setTimeout(() => {
         const timeoutErr = new Error('Tiempo máximo de descarga agotado en yt-dlp.');
         this.killChildProcessHard(child, () => finish(timeoutErr));
-        finish(timeoutErr);
       }, 20 * 60 * 1000);
 
       child.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        const match = text.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-        if (match) {
-          const pct = Math.min(99, Math.round(Number(match[1])));
-          if (pct > lastPct) {
-            lastPct = pct;
+        const lines = chunk.toString('utf8').split(/[\r\n]+/);
+        for (const line of lines) {
+          if (!line) continue;
+          const pctMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB))?/i);
+          if (pctMatch) {
+            const rawPct = Number(pctMatch[1]);
+            if (pctMatch[2] && pctMatch[3]) {
+              const parsedTotal = this.parseHumanBytes(pctMatch[2], pctMatch[3]);
+              if (parsedTotal > job.totalBytes) job.totalBytes = parsedTotal;
+            }
+            const pctInt = Math.min(99, Math.round(rawPct));
+            if (rawPct > lastPct + 0.05) {
+              lastPct = rawPct;
+              resetStall();
+              job.progressPct = Math.max(job.progressPct, pctInt);
+              if (job.totalBytes > 0 && lastDiskBytes === 0) {
+                const estBytes = Math.round((rawPct / 100) * job.totalBytes);
+                const delta = Math.max(0, estBytes - job.bytesDownloaded);
+                if (estBytes > job.bytesDownloaded) job.bytesDownloaded = estBytes;
+                this.markJobProgress(job, delta, 'download');
+              } else {
+                this.markJobProgress(job);
+              }
+            }
+          } else if (/\[Merger\]|\[ffmpeg\]|Merging formats|\[ExtractAudio\]|\[Fixup/i.test(line)) {
             resetStall();
-            job.progressPct = pct;
             this.markJobProgress(job);
           }
-        } else if (/\[Merger\]|\[ffmpeg\]|Merging formats/i.test(text)) {
-          resetStall();
-          this.markJobProgress(job);
         }
       });
       child.stderr.on('data', (chunk: Buffer) => {

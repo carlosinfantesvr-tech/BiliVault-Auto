@@ -640,7 +640,12 @@ export default function App() {
       ((workerSnap?.retryingCount ?? 0) > 0 && downloadingNow === 0 && uploadingNow === 0)
     ) {
       return {
-        label: isStalledNow ? 'Sin actividad · recuperando' : 'Recuperándose',
+        label:
+          (workerSnap?.activeStuckCount ?? 0) > 0
+            ? 'Bloqueado · recuperando'
+            : isStalledNow
+              ? 'Sin actividad · recuperando'
+              : 'Recuperándose',
         tone: 'text-[#F59E0B]',
         icon: AlertTriangle,
       };
@@ -898,7 +903,6 @@ export default function App() {
         {
           method: 'POST',
           body: JSON.stringify({
-            maxConcurrency: profile.maxConcurrency,
             autoStart: true,
             items: targets.map((v) => ({
               videoId: v.id,
@@ -1245,17 +1249,15 @@ export default function App() {
                     {profile.driveRootFolderName || DEFAULT_ROOT_FOLDER}
                   </h1>
                   <p className="text-xs text-[#94A3B8] tabular-nums">
-                    {completedCount} de {detectedCount} vídeos completados
+                    {completedCount} de {detectedCount} vídeos completados en Drive
                     {' · '}
                     Motor: {activeEngineLabel}
-                    {downloadingNow > 0 || uploadingNow > 0
-                      ? ` · ${downloadingNow} descargando, ${uploadingNow} subiendo`
-                      : ''}
+                    {` · ${downloadingNow} descargando, ${uploadingNow} subiendo`}
                     {(workerSnap?.retryingCount ?? 0) > 0
-                      ? ` · ${workerSnap?.retryingCount} en reintento`
+                      ? ` · ${workerSnap?.retryingCount} recuperables`
                       : ''}
                     {failedCount > 0
-                      ? ` · ${failedCount} error definitivo${unfinishedCount > 0 ? ' (la cola continúa)' : ''}`
+                      ? ` · ${failedCount} definitivos${unfinishedCount > 0 ? ' (la cola continúa)' : ''}`
                       : ''}
                     {unifiedCounters.completedMissingDriveId > 0
                       ? ` · ${unifiedCounters.completedMissingDriveId} sin ID de Drive`
@@ -1344,8 +1346,16 @@ export default function App() {
                 { label: 'Completados', value: String(completedCount), tone: 'text-[#22C55E]' },
                 { label: 'Pendientes', value: String(pendingCount), tone: 'text-[#FBBF24]' },
                 { label: 'En proceso', value: String(inProgressCount), tone: 'text-[#38BDF8]' },
-                { label: 'Errores', value: String(failedCount), tone: failedCount > 0 ? 'text-[#EF4444]' : 'text-[#94A3B8]' },
-                { label: 'Velocidad real', value: `${formatBytes(totalSpeedBps)}/s`, tone: 'text-white' },
+                {
+                  label: 'Errores (rec. / def.)',
+                  value: `${workerSnap?.retryingCount ?? 0} / ${failedCount}`,
+                  tone: failedCount > 0 ? 'text-[#EF4444]' : (workerSnap?.retryingCount ?? 0) > 0 ? 'text-[#F59E0B]' : 'text-[#94A3B8]',
+                },
+                {
+                  label: 'Velocidad real',
+                  value: isStalledNow ? '0 B/s · sin actividad' : `${formatBytes(totalSpeedBps)}/s`,
+                  tone: isStalledNow ? 'text-[#F59E0B]' : 'text-white',
+                },
                 {
                   label: 'Tiempo estimado',
                   value: formatEta(workerSnap?.estimatedSecondsRemaining, unfinishedCount, {
